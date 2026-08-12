@@ -170,6 +170,40 @@ class FSDPStrategy(FSDPStrategyBase):
 
         cpu_offload = CPUOffload(offload_params=self.cfg.fsdp_config.cpu_offload)
 
+        # RECAP/OpenPI: when training only the action expert, the PaliGemma
+        # backbone is completely frozen. Keep it outside FSDP management.
+        # This avoids nested FSDP state-dict issues on the frozen vision tower
+        # while preserving the normal auto-wrap policy for the action expert.
+        ignored_modules = None
+        if self.cfg.fsdp_config.get("ignore_frozen_paligemma", False):
+            paligemma_with_expert = getattr(model, "paligemma_with_expert", None)
+            paligemma = (
+                getattr(paligemma_with_expert, "paligemma", None)
+                if paligemma_with_expert is not None
+                else None
+            )
+
+            if paligemma is None:
+                raise RuntimeError(
+                    "ignore_frozen_paligemma=True, but model has no "
+                    "paligemma_with_expert.paligemma module"
+                )
+
+            trainable = [
+                name
+                for name, param in paligemma.named_parameters()
+                if param.requires_grad
+            ]
+
+            if trainable:
+                raise RuntimeError(
+                    "Refusing to ignore PaliGemma because it still has "
+                    f"{len(trainable)} trainable parameters. "
+                    f"First entries: {trainable[:10]}"
+                )
+
+            ignored_modules = [paligemma]
+
         fsdp_model = FSDP(
             module=model,
             param_init_fn=init_fn,
@@ -184,6 +218,7 @@ class FSDPStrategy(FSDPStrategyBase):
             limit_all_gathers=self.cfg.fsdp_config.limit_all_gathers,
             use_orig_params=self.cfg.fsdp_config.use_orig_params,
             cpu_offload=cpu_offload,
+            ignored_modules=ignored_modules,
         )
         return fsdp_model
 

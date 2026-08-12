@@ -14,6 +14,12 @@ dist
 logs/*
 logs_baseline/*
 outputs/*
+test_data/
+rollouts/
+.cache/
+checkpoints/
+*.bak*
+toolkits/recap_r1pro/vendor/
 *.so
 .venv
 .docs-venv

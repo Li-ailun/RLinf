@@ -151,7 +151,11 @@ def build_input_transforms(
     import openpi.models.model as _openpi_model
     import openpi.transforms as _openpi_transforms
 
-    from rlinf.models.embodiment.openpi.policies import franka_policy, libero_policy
+    from rlinf.models.embodiment.openpi.policies import (
+        franka_policy,
+        libero_policy,
+        r1pro_policy,
+    )
 
     _mt_map = {
         "pi0": _openpi_model.ModelType.PI0,
@@ -173,6 +177,14 @@ def build_input_transforms(
                 action_dim=action_dim, model_type=model_type_enum
             )
         )
+
+    elif env_type == "r1pro":
+        if action_dim < 20:
+            raise ValueError(
+                f"R1 Pro model action width must be at least 20, got {action_dim}"
+            )
+        input_transforms.append(_openpi_transforms.InjectDefaultPrompt(default_prompt))
+        input_transforms.append(r1pro_policy.R1ProInputs())
 
     else:
         raise ValueError(f"Unknown environment type: {env_type}")

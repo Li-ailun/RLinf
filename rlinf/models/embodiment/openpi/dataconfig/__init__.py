@@ -64,6 +64,9 @@ from rlinf.models.embodiment.openpi.dataconfig.metaworld_dataconfig import (
 from rlinf.models.embodiment.openpi.dataconfig.polaris_dataconfig import (
     LeRobotPolarisDroidDataConfig,
 )
+from rlinf.models.embodiment.openpi.dataconfig.r1pro_dataconfig import (
+    LeRobotR1ProDataConfig,
+)
 from rlinf.models.embodiment.openpi.dataconfig.realworld_dataconfig import (
     LeRobotRealworldDataConfig,
 )
@@ -483,6 +486,20 @@ _CONFIGS = [
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi05_r1pro",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50),
+        data=LeRobotR1ProDataConfig(
+            repo_id="lixiang/hang_wire_stripper_on_wall_hook_20d",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_r1pro/assets"),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "checkpoints/jax/pi05_base/params"
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+        num_train_steps=20_000,
     ),
     TrainConfig(
         name="pi05_gsenv",

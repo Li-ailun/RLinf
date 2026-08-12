@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+"""R1 Pro ROS rollout client with RTC and operator episode classification."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+_TOOLKIT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_TOOLKIT_DIR))
+
+from episode_staging_writer import (  # noqa: E402
+    EpisodeStagingWriter,
+    recover_partial_episodes,
+)
+from keyboard_episode_controller import (  # noqa: E402
+    ControlAction,
+    EpisodeKeyboardController,
+    EpisodePhase,
+    TerminalKeyReader,
+)
+
+
+def _load_openpi_client_module(openpi_root: Path):
+    server_dir = openpi_root / "myscripts/server"
+    client_package = openpi_root / "packages/openpi-client/src"
+    if not (server_dir / "r1pro_ros_client_node.py").is_file():
+        raise FileNotFoundError(f"R1 Pro ROS client not found under {server_dir}")
+    sys.path.insert(0, str(server_dir))
+    sys.path.insert(0, str(client_package))
+    import r1pro_ros_client_node
+
+    return r1pro_ros_client_node
+
+
+def _parse_rollout_args() -> tuple[argparse.Namespace, list[str]]:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        "--openpi-root",
+        type=Path,
+        default=Path(os.environ.get("OPENPI_ROOT", "/home/lixiang/PROJECT/openpi")),
+    )
+    parser.add_argument(
+        "--rollout-root",
+        type=Path,
+        default=Path("/home/lixiang/PROJECT/RLinf/rollouts/r1pro_recap"),
+    )
+    rollout_args, remaining = parser.parse_known_args()
+    return rollout_args, remaining
+
+
+def _parse_base_args(module, remaining: list[str]):
+    original = sys.argv
+    try:
+        sys.argv = [original[0], *remaining]
+        return module.parse_args()
+    finally:
+        sys.argv = original
+
+
+def _make_rollout_client_class(base_module):
+    class R1ProRecapRolloutClient(base_module.R1ProRosOpenPIClient):
+        """Add classified episode recording around the validated OpenPI client."""
+
+        def __init__(self, args, *, rollout_root: Path):
+            super().__init__(args)
+            recovered = recover_partial_episodes(rollout_root)
+            if recovered:
+                self.get_logger().warn(
+                    f"Recovered {len(recovered)} incomplete episodes as discarded"
+                )
+            self.episode_writer = EpisodeStagingWriter(rollout_root)
+            self.episode_controller = EpisodeKeyboardController()
+            self.key_reader = TerminalKeyReader()
+            self.key_reader.start()
+            self._minimum_valid_request_id = 1
+            self._shutdown_started = False
+            self._last_step_record = None
+            self.get_logger().info(
+                "Episode keys: [Enter/Space] start, [S] success, [F] failure, "
+                "[D] discard, [Esc] emergency stop, [R] reset after stop, [Q] quit"
+            )
+
+        def _control_timer(self):
+            for key in self.key_reader.poll():
+                event = self.episode_controller.handle_key(key)
+                if event is not None:
+                    self._handle_control_event(event)
+
+            if self.episode_controller.phase != EpisodePhase.RUNNING:
+                return
+            super()._control_timer()
+
+        def _handle_control_event(self, event) -> None:
+            if event.action == ControlAction.START:
+                if not self._ready():
+                    self.get_logger().error(
+                        "Cannot start: cameras or R1 Pro joint feedback are not ready"
+                    )
+                    self.episode_controller.phase = EpisodePhase.READY
+                    return
+                self._invalidate_policy_state()
+                episode_id = self.episode_writer.start(
+                    prompt=self.prompt,
+                    metadata={
+                        "execute": self.execute,
+                        "rate_hz": float(self.args.rate_hz),
+                        "model_horizon": 50,
+                        "requery_steps": int(self.args.requery_steps),
+                        "rtc_enabled": bool(self.rtc_enabled),
+                        "rtc_execution_horizon": int(self.args.rtc_execution_horizon),
+                        "rtc_max_guidance_weight": float(
+                            self.args.rtc_max_guidance_weight
+                        ),
+                    },
+                )
+                self.get_logger().info(f"[episode] started {episode_id}")
+                return
+
+            if event.action == ControlAction.FINALIZE:
+                self._hold_and_invalidate()
+                try:
+                    destination = self.episode_writer.finalize(event.decision)
+                except Exception as error:
+                    self.get_logger().error(f"Episode finalize failed: {error}")
+                    self.episode_controller.handle_key("\x1b")
+                    return
+                self.get_logger().info(
+                    f"[episode] {event.decision.value}: {destination}"
+                )
+                self.episode_controller.complete_finalize()
+                return
+
+            if event.action == ControlAction.EMERGENCY_STOP:
+                self._hold_and_invalidate()
+                destination = self.episode_writer.abort_to_discarded(
+                    "operator_emergency_stop"
+                )
+                self.get_logger().error(
+                    f"[episode] EMERGENCY STOP; partial data={destination}"
+                )
+                return
+
+            if event.action == ControlAction.RESET:
+                self._invalidate_policy_state()
+                self.get_logger().info("[episode] emergency stop reset; READY")
+                return
+
+            if event.action == ControlAction.QUIT:
+                self._request_shutdown()
+
+        def _record_step(self, raw_action, safe_action, safety_summary: str):
+            super()._record_step(raw_action, safe_action, safety_summary)
+            self._last_step_record = (
+                np.asarray(raw_action, dtype=np.float32).copy(),
+                np.asarray(safe_action, dtype=np.float32).copy(),
+                str(safety_summary),
+            )
+
+        def _publish_one_action(self, raw_action20, obs: dict, now: float):
+            chunk_index = max(int(self.action_index) - 1, 0)
+            super()._publish_one_action(raw_action20, obs, now)
+            if not self.episode_writer.active or self._last_step_record is None:
+                return
+            raw_action, safe_action, safety_summary = self._last_step_record
+            try:
+                self.episode_writer.append_frame(
+                    images={
+                        name: np.asarray(image).copy()
+                        for name, image in obs["images"].items()
+                    },
+                    state20=np.asarray(obs["state"], dtype=np.float32),
+                    action20=safe_action,
+                    raw_action20=raw_action,
+                    timestamp_ns=time.time_ns(),
+                    safety=safety_summary,
+                    action_chunk_index=chunk_index,
+                    policy_query_id=int(self.query_count),
+                )
+            except Exception as error:
+                self.get_logger().error(
+                    f"[episode] recording failed; entering emergency stop: {error}"
+                )
+                self.episode_controller.phase = EpisodePhase.EMERGENCY_STOP
+                self._hold_and_invalidate()
+                destination = self.episode_writer.abort_to_discarded(
+                    f"recording_failure:{type(error).__name__}"
+                )
+                self.get_logger().error(
+                    f"[episode] partial data preserved at {destination}"
+                )
+
+        def _async_query_worker(
+            self,
+            request_id: int,
+            obs: dict,
+            reason: str,
+            action_index_at_request: int,
+        ):
+            started = time.monotonic()
+            try:
+                actions = self._query_policy(obs)
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                info = {
+                    "request_id": request_id,
+                    "reason": reason,
+                    "elapsed_ms": elapsed_ms,
+                    "ready_time": time.monotonic(),
+                    "action_index_at_request": action_index_at_request,
+                }
+                with self.async_lock:
+                    stale = request_id < self._minimum_valid_request_id
+                    if not stale:
+                        self.async_next_chunk = actions
+                        self.async_next_info = info
+                        self.async_completed_count += 1
+                        if reason != "initial":
+                            self.rtc_latency_max_ms = max(
+                                self.rtc_latency_max_ms,
+                                elapsed_ms,
+                            )
+                    self.async_inflight = False
+                    self.async_failure_count = 0
+                    self.async_next_retry_time = 0.0
+                    self.async_last_error = None
+                if stale:
+                    self.get_logger().info(
+                        f"[async] discarded stale policy query #{request_id}"
+                    )
+                else:
+                    self.get_logger().info(
+                        f"[async] policy query #{request_id} ready: "
+                        f"shape={actions.shape}, elapsed_ms={elapsed_ms:.1f}, "
+                        f"reason={reason}"
+                    )
+            except Exception as error:
+                with self.async_lock:
+                    self.async_inflight = False
+                    self.async_last_error = repr(error)
+                    self.async_failure_count += 1
+                    backoff = min(
+                        2.0,
+                        0.25 * (2 ** min(self.async_failure_count - 1, 3)),
+                    )
+                    self.async_next_retry_time = time.monotonic() + backoff
+                self.get_logger().error(
+                    f"[async] policy query #{request_id} failed: {error}"
+                )
+
+        def _invalidate_policy_state(self) -> None:
+            with self.async_lock:
+                self._minimum_valid_request_id = self.async_started_count + 1
+                self.async_next_chunk = None
+                self.async_next_info = None
+            self.action_chunk_raw = None
+            self.action_index = 0
+            self._last_step_record = None
+
+        def _hold_and_invalidate(self) -> None:
+            self._invalidate_policy_state()
+            if self.execute and self._ready():
+                self._publish_action20(self._build_state20())
+
+        def _request_shutdown(self):
+            if self._shutdown_started:
+                return
+            self._shutdown_started = True
+            self._hold_and_invalidate()
+            self.episode_writer.close()
+            self.key_reader.close()
+            super()._request_shutdown()
+
+    return R1ProRecapRolloutClient
+
+
+def main() -> None:
+    """Run the RLinf rollout node using OpenPI's proven ROS/WebSocket contract."""
+    rollout_args, remaining = _parse_rollout_args()
+    openpi_root = rollout_args.openpi_root.expanduser().resolve()
+    base_module = _load_openpi_client_module(openpi_root)
+    args = _parse_base_args(base_module, remaining)
+    client_class = _make_rollout_client_class(base_module)
+
+    base_module.rclpy.init()
+    node = client_class(args, rollout_root=rollout_args.rollout_root)
+    try:
+        base_module.rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node._request_shutdown()  # noqa: SLF001
+        node.destroy_node()
+        if base_module.rclpy.ok():
+            base_module.rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

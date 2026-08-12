@@ -41,7 +41,11 @@ from openpi.transforms import DataTransformFn
 from torch.utils.data import Dataset
 
 from rlinf.data.storage.lerobot import episode_boundaries
-from rlinf.models.embodiment.openpi.policies import franka_policy, libero_policy
+from rlinf.models.embodiment.openpi.policies import (
+    franka_policy,
+    libero_policy,
+    r1pro_policy,
+)
 
 from .common import BaseDataLoaderImpl, ReCapMixtureDataset
 from .utils import (
@@ -84,6 +88,16 @@ _REPACK_KEYS = {
         "observation/wrist_image": "wrist_image",
         "observation/state": "state",
         "actions": "actions",
+        "prompt": "prompt",
+    },
+    "r1pro": {
+        "images": {
+            "cam_high": "observation.images.cam_high",
+            "cam_left_wrist": "observation.images.cam_left_wrist",
+            "cam_right_wrist": "observation.images.cam_right_wrist",
+        },
+        "state": "observation.state",
+        "actions": "action",
         "prompt": "prompt",
     },
 }
@@ -286,7 +300,7 @@ class ValueDataset(Dataset):
         self._transform = self._build_transform(
             robot_type=robot_type,
             model_type=model_type,
-            action_dim=action_dim or 32,
+            model_action_dim=action_dim or 32,
             default_prompt=default_prompt,
         )
         self._tasks = load_task_descriptions(local_path) or (
@@ -306,7 +320,13 @@ class ValueDataset(Dataset):
         logger.info(f"ValueDataset: {dataset_path}, {min(n, max_samples or n)} samples")
 
     @staticmethod
-    def _build_transform(robot_type, model_type, action_dim, default_prompt):
+    def _build_transform(robot_type, model_type, model_action_dim, default_prompt):
+        """Build transforms up to the model's padded state/action width.
+
+        ``model_action_dim`` is the OpenPI internal width (normally 32), not
+        the robot's physical action width. Robot-specific input transforms
+        validate the physical width before padding.
+        """
         model_type_lower = model_type.lower()
         model_type_enum = _MODEL_TYPE_MAP[model_type_lower]
         robot = robot_type.lower()
@@ -327,13 +347,20 @@ class ValueDataset(Dataset):
         elif robot in ("franka", "franka_co_train"):
             transforms_list.append(
                 franka_policy.FrankaEEInputs(
-                    action_dim=action_dim,
+                    action_dim=model_action_dim,
                     model_type=model_type_enum,
                 )
             )
+        elif robot == "r1pro":
+            if model_action_dim < 20:
+                raise ValueError(
+                    "R1 Pro model_action_dim must be at least its physical "
+                    f"20D width, got {model_action_dim}"
+                )
+            transforms_list.append(r1pro_policy.R1ProInputs())
 
         transforms_list.append(_openpi_transforms.InjectDefaultPrompt(default_prompt))
-        transforms_list.append(_openpi_transforms.PadStatesAndActions(action_dim))
+        transforms_list.append(_openpi_transforms.PadStatesAndActions(model_action_dim))
 
         return _openpi_transforms.compose(transforms_list)
 

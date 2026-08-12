@@ -38,6 +38,8 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     override_config_kwargs = cfg.openpi
     if override_config_kwargs is not None:
         for key, val in override_config_kwargs.items():
+            if key == "assets_path":
+                continue
             actor_model_config.__dict__[key] = val
     checkpoint_dir = download.maybe_download(str(cfg.model_path))
 
@@ -73,10 +75,32 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     )
     if data_config.asset_id is None:
         raise ValueError("Asset id is required to load norm stats.")
-    norm_stats = _checkpoints.load_norm_stats(checkpoint_dir, data_config.asset_id)
 
     repack_transforms = transforms.Group()
     default_prompt = None
+    model_transforms = []
+    for transform in data_config.model_transforms.inputs:
+        if type(transform).__name__ == "TokenizePrompt":
+            from rlinf.data.datasets.recap.cfg_model import (
+                TokenizePromptWithGuidance,
+            )
+
+            model_transforms.append(
+                TokenizePromptWithGuidance(
+                    tokenizer=transform.tokenizer,
+                    discrete_state_input=getattr(
+                        transform,
+                        "discrete_state_input",
+                        False,
+                    ),
+                )
+            )
+        else:
+            model_transforms.append(transform)
+
+    assets_path = str(cfg.openpi.get("assets_path", checkpoint_dir))
+    norm_stats = _checkpoints.load_norm_stats(assets_path, data_config.asset_id)
+
     model.setup_wrappers(
         transforms=[
             *repack_transforms.inputs,
@@ -85,7 +109,7 @@ def get_model(cfg: DictConfig, torch_dtype=None):
             transforms.Normalize(
                 norm_stats, use_quantiles=data_config.use_quantile_norm
             ),
-            *data_config.model_transforms.inputs,
+            *model_transforms,
         ],
         output_transforms=[
             *data_config.model_transforms.outputs,

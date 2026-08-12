@@ -1,0 +1,108 @@
+# R1 Pro ReCap Value Model forward/backward smoke test.
+# Required environment variables:
+#   RLINF_SIGLIP_PATH: local SigLIP2-so400m-patch14-224 checkpoint
+#   RLINF_GEMMA3_PATH: local Gemma-3-270m checkpoint with tokenizer files
+
+defaults:
+  - model/recap_value_model@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:REPO_PATH}/examples/offline_rl/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor,env,rollout: all
+
+runner:
+  task_type: sft
+  logger:
+    log_path: "../results"
+    project_name: rlinf
+    experiment_name: "r1pro_value_sft_smoke"
+    logger_backends: ["tensorboard"]
+  max_epochs: 1
+  max_steps: 20
+  val_check_interval: -1
+  save_interval: -1
+
+data:
+  tag: "smoke_mixed"
+  train_data_paths:
+    - dataset_path: "/home/lixiang/PROJECT/RLinf/test_data/r1pro_recap_smoke_mixed"
+      type: "rollout"
+      weight: 1.0
+      robot_type: "r1pro"
+      model_type: "pi05"
+  eval_data_paths: []
+  train_num_workers: 0
+  eval_num_workers: 0
+  persistent_workers: false
+  pin_memory: false
+  do_augment: false
+  gamma: 1.0
+  action_horizon: 50
+  normalize_to_minus_one_zero: true
+  # OpenPI internal padded width. Raw R1 Pro state/action remain physical 20D.
+  action_dim: 32
+  robot_type: "r1pro"
+  model_type: "pi05"
+  balance_weights: false
+  seed: 42
+
+algorithm:
+  adv_type: gae
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+  micro_batch_size: 1
+  global_batch_size: 1
+  seed: 0
+
+  model:
+    precision: bf16
+    siglip_path: ${oc.env:RLINF_SIGLIP_PATH}
+    gemma3_path: ${oc.env:RLINF_GEMMA3_PATH}
+    tokenizer_path: ${oc.env:RLINF_GEMMA3_PATH}
+    critic_expert_variant: "gemma_1m"
+    # ValueCritic stores the OpenPI internal padded width; it does not predict actions.
+    action_dim: 32
+    action_horizon: 50
+    freeze_vision_encoder: true
+    freeze_vlm: true
+
+  optim:
+    lr: 1.0e-4
+    value_lr: 1.0e-4
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-8
+    weight_decay: 1.0e-10
+    clip_grad: 1.0
+    lr_scheduler: "constant"
+    lr_warmup_steps: 0
+    total_training_steps: 20
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "no_shard"
+    use_orig_params: true
+    gradient_checkpointing: false
+    mixed_precision:
+      param_dtype: ${actor.model.precision}
+      reduce_dtype: ${actor.model.precision}
+      buffer_dtype: ${actor.model.precision}
+
+reward:
+  use_reward_model: false
+
+critic:
+  use_critic_model: false

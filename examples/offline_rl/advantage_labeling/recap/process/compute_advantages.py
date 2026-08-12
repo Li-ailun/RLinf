@@ -124,6 +124,17 @@ KEY_MAPPINGS = {
         "state": "observation/state",
         "task": "prompt",
     },
+    "r1pro": {
+        # Real Galaxea R1 Pro LeRobot format.
+        # "images.<name>" is converted by build_obs() into a nested
+        # obs["images"][<name>] dictionary expected by R1ProInputs.
+        "observation.images.cam_high": "images.cam_high",
+        "observation.images.cam_low": "images.cam_low",
+        "observation.images.cam_left_wrist": "images.cam_left_wrist",
+        "observation.images.cam_right_wrist": "images.cam_right_wrist",
+        "observation.state": "state",
+        "task": "prompt",
+    },
     "droid": {
         "observation.exterior_image_1_left": "observation/exterior_image_1_left",
         "observation.wrist_image_left": "observation/wrist_image_left",
@@ -354,7 +365,11 @@ def build_obs(
                 )
         elif src_key in sample:
             val = to_numpy(sample[src_key])
-            obs[dst_key] = val
+            if dst_key.startswith("images."):
+                camera_name = dst_key.split(".", 1)[1]
+                obs.setdefault("images", {})[camera_name] = val
+            else:
+                obs[dst_key] = val
 
     return obs
 

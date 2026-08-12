@@ -41,17 +41,13 @@ Episode keys are read from the terminal:
 - `F`: retain the active episode as failure.
 - `D`: retain it only under `discarded/` and exclude it from training.
 - `Esc`: emergency hold and move partial data to `discarded/`.
-- `R`: return to READY after an emergency stop.
+- `R`: start the dual-arm physical reset after an episode or emergency stop.
 - `Q`: quit while READY.
 
 ## Development status
 
-The current keyboard controller records and classifies episodes. After a normal
-`S`, `F`, or `D` finalization it returns directly to `READY`; after `Esc`, `R`
-only clears the software emergency-stop state. It does not yet command a
-physical arm reset.
-
-The next implementation step is an explicit reset phase between episodes:
+The keyboard controller now includes an explicit physical reset phase between
+episodes:
 
 1. After success, failure, discard, or emergency stop, wait for the operator to
    press `R`.
@@ -61,8 +57,13 @@ The next implementation step is an explicit reset phase between episodes:
    frame.
 3. Disable policy inference and episode recording throughout the reset phase,
    and invalidate pending asynchronous policy responses.
-4. When the reset interval completes, automatically start policy inference and
-   recording for the next episode. `Esc` must remain available during reset.
+4. When the reset interval completes and inputs are ready, automatically start
+   policy inference and recording for the next episode. `Esc` remains available
+   during reset.
+
+Use `--reset-duration-sec` to override the default 3-second interval. In
+dry-run mode, the client logs the reset phase and waits without publishing robot
+targets.
 
 Hardware emergency stops must be released by the operator before commanding a
 reset; the software state machine must not bypass the hardware interlock.

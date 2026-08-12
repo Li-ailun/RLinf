@@ -28,6 +28,8 @@ class EpisodePhase(str, Enum):
     READY = "ready"
     RUNNING = "running"
     FINALIZING = "finalizing"
+    RESET_REQUIRED = "reset_required"
+    RESETTING = "resetting"
     EMERGENCY_STOP = "emergency_stop"
     STOPPED = "stopped"
 
@@ -91,8 +93,15 @@ class EpisodeKeyboardController:
                 return ControlEvent(ControlAction.FINALIZE, decisions[normalized])
             return None
 
-        if self.phase == EpisodePhase.EMERGENCY_STOP and normalized == "r":
-            self.phase = EpisodePhase.READY
+        if (
+            self.phase
+            in {
+                EpisodePhase.RESET_REQUIRED,
+                EpisodePhase.EMERGENCY_STOP,
+            }
+            and normalized == "r"
+        ):
+            self.phase = EpisodePhase.RESETTING
             return ControlEvent(ControlAction.RESET)
         return None
 
@@ -100,6 +109,12 @@ class EpisodeKeyboardController:
         """Return to READY only after the episode writer has committed data."""
         if self.phase != EpisodePhase.FINALIZING:
             raise RuntimeError(f"Cannot complete finalize from phase {self.phase}")
+        self.phase = EpisodePhase.RESET_REQUIRED
+
+    def complete_reset(self) -> None:
+        """Return to READY after the physical reset interval has elapsed."""
+        if self.phase != EpisodePhase.RESETTING:
+            raise RuntimeError(f"Cannot complete reset from phase {self.phase}")
         self.phase = EpisodePhase.READY
 
 

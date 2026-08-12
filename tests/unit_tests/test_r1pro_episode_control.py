@@ -48,7 +48,30 @@ def test_keyboard_requires_legal_episode_transitions():
     assert controller.phase == keyboard.EpisodePhase.FINALIZING
 
     controller.complete_finalize()
+    assert controller.phase == keyboard.EpisodePhase.RESET_REQUIRED
+
+    reset = controller.handle_key("r")
+    assert reset.action == keyboard.ControlAction.RESET
+    assert controller.phase == keyboard.EpisodePhase.RESETTING
+
+    controller.complete_reset()
     assert controller.phase == keyboard.EpisodePhase.READY
+
+
+def test_keyboard_reset_is_required_after_emergency_stop():
+    """Emergency stop requires R before a physical reset may start."""
+    controller = keyboard.EpisodeKeyboardController()
+    stop = controller.handle_key("\x1b")
+    assert stop.action == keyboard.ControlAction.EMERGENCY_STOP
+    assert controller.phase == keyboard.EpisodePhase.EMERGENCY_STOP
+
+    reset = controller.handle_key("r")
+    assert reset.action == keyboard.ControlAction.RESET
+    assert controller.phase == keyboard.EpisodePhase.RESETTING
+
+    interrupted = controller.handle_key("\x1b")
+    assert interrupted.action == keyboard.ControlAction.EMERGENCY_STOP
+    assert controller.phase == keyboard.EpisodePhase.EMERGENCY_STOP
 
 
 def test_episode_writer_atomically_classifies_success(tmp_path):

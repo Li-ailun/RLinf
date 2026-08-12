@@ -69,12 +69,16 @@ def _parse_rollout_args() -> tuple[argparse.Namespace, list[str]]:
 
 
 def _parse_base_args(module, remaining: list[str]):
+    """Parse OpenPI arguments and separate ROS-specific arguments."""
     original = sys.argv
     try:
         sys.argv = [original[0], *remaining]
-        return module.parse_args()
+        parsed = module.parse_args()
     finally:
         sys.argv = original
+    if isinstance(parsed, tuple) and len(parsed) == 2:
+        return parsed[0], parsed[1]
+    return parsed, []
 
 
 RESET_ARM_POSITIONS = (0.25, 0.0, 0.0, -2.018, 0.0, 0.0, 0.0)
@@ -382,10 +386,10 @@ def main() -> None:
     rollout_args, remaining = _parse_rollout_args()
     openpi_root = rollout_args.openpi_root.expanduser().resolve()
     base_module = _load_openpi_client_module(openpi_root)
-    args = _parse_base_args(base_module, remaining)
+    args, ros_args = _parse_base_args(base_module, remaining)
     client_class = _make_rollout_client_class(base_module)
 
-    base_module.rclpy.init()
+    base_module.rclpy.init(args=ros_args)
     node = client_class(
         args,
         rollout_root=rollout_args.rollout_root,

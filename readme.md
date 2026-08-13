@@ -46,3 +46,9 @@ Esc          软件急停并丢弃当前 episode
 R            双臂复位
 Enter/Space  复位结束后开始下一 episode
 Q            READY 状态下退出
+
+
+
+#####
+codex进度记录在：
+/home/lixiang/PROJECT/RLinf/toolkits/recap_r1pro/README.md

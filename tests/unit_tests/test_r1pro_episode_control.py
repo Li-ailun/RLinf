@@ -12,6 +12,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -31,6 +32,7 @@ def _load(name: str):
 keyboard = _load("keyboard_episode_controller")
 writer_module = _load("episode_staging_writer")
 finalizer = _load("finalize_lerobot_dataset")
+rollout = _load("r1pro_recap_rollout_node")
 
 
 def test_keyboard_requires_legal_episode_transitions():
@@ -57,6 +59,10 @@ def test_keyboard_requires_legal_episode_transitions():
     controller.complete_reset()
     assert controller.phase == keyboard.EpisodePhase.READY
 
+    next_episode = controller.handle_key(" ")
+    assert next_episode.action == keyboard.ControlAction.START
+    assert controller.phase == keyboard.EpisodePhase.RUNNING
+
 
 def test_keyboard_reset_is_required_after_emergency_stop():
     """Emergency stop requires R before a physical reset may start."""
@@ -72,6 +78,32 @@ def test_keyboard_reset_is_required_after_emergency_stop():
     interrupted = controller.handle_key("\x1b")
     assert interrupted.action == keyboard.ControlAction.EMERGENCY_STOP
     assert controller.phase == keyboard.EpisodePhase.EMERGENCY_STOP
+
+
+def test_completed_physical_reset_waits_for_operator_start(monkeypatch):
+    """A completed reset must return to READY without creating an episode."""
+
+    class FakeBaseClient:
+        pass
+
+    client_class = rollout._make_rollout_client_class(  # noqa: SLF001
+        SimpleNamespace(R1ProRosOpenPIClient=FakeBaseClient)
+    )
+    client = client_class.__new__(client_class)
+    client._reset_deadline = 1.0  # noqa: SLF001
+    client._reset_status_logged = False  # noqa: SLF001
+    client._ready = lambda: True  # noqa: SLF001
+    client.episode_controller = keyboard.EpisodeKeyboardController()
+    client.episode_controller.phase = keyboard.EpisodePhase.RESETTING
+    client.get_logger = lambda: SimpleNamespace(info=lambda _message: None)
+    started = []
+    client._start_episode = lambda: started.append(True)  # noqa: SLF001
+    monkeypatch.setattr(rollout.time, "monotonic", lambda: 2.0)
+
+    client._maybe_complete_reset()  # noqa: SLF001
+
+    assert client.episode_controller.phase == keyboard.EpisodePhase.READY
+    assert started == []
 
 
 def test_episode_writer_atomically_classifies_success(tmp_path):

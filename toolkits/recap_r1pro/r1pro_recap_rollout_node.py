@@ -254,8 +254,10 @@ def _make_rollout_client_class(base_module):
                 return
             self._reset_deadline = None
             self.episode_controller.complete_reset()
-            self.get_logger().info("[episode] dual-arm reset complete")
-            self._start_episode()
+            self.get_logger().info(
+                "[episode] dual-arm reset complete; press Enter/Space to start "
+                "the next episode"
+            )
 
         def _record_step(self, raw_action, safe_action, safety_summary: str):
             super()._record_step(raw_action, safe_action, safety_summary)

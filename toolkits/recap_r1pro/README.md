@@ -179,25 +179,29 @@ those assets are copied into a separately versioned asset directory.
 
 Staging root: `/home/lixiang/PROJECT/RLinf/rollouts/r1pro_recap`.
 
-| Classification | Frames | `execute` | Status |
-| --- | ---: | --- | --- |
-| success | 74 | `false` | dry-run only |
-| success | 43 | `false` | dry-run only |
-| failure | 59 | `false` | dry-run only |
-| success | 168 | `true` | real execution bring-up |
-| discarded | 11 | mixed/diagnostic | excluded from training |
-| `.partial` | 22 | unfinished | not accepted; recover as discarded |
+| Classification | Episodes | Frames | `execute` | Status |
+| --- | ---: | ---: | --- | --- |
+| success | 4 | 634 | `true` | formal Round 1 input |
+| failure | 10 | 868 | `true` | formal Round 1 input |
+| accepted total | 14 | 1,502 | `true` | converted and validated |
+| discarded | 2 | 33 | excluded | not used for training |
+| `.partial` | 0 | 0 | n/a | empty after collection |
 
-The four accepted episodes contain 344 frames. A full read-only validation
-confirmed all image files decode, all frame indices are contiguous, state/action
-vectors are finite 20D values, camera shapes match the fixed contract, and the
-median frame interval is 66.67 ms. However, only the 168-frame `execute=true`
-episode represents real commands sent to the robot. The three `execute=false`
-episodes must not enter a formal training round.
+Formal Round 1 was converted to:
 
-The current converter validates structure but does not yet reject
-`metadata.execute=false`. Filter those episodes manually or add a default
-execute-only guard before formal conversion.
+`/home/lixiang/PROJECT/RLinf/rollouts/lerobot/r1pro_recap_round_001`
+
+The output is a LeRobot **v2.1** dataset (`repo_id`:
+`lixiang/r1pro_recap_round_001`) with 14 episode Parquet files, 1,502 rows,
+and 1,502 unique `(episode_index, frame_index)` keys. It contains 634 success
+frames and 868 failure frames. Exactly one final row per episode has
+`done=True`, yielding 14 terminal rows. State and action are finite 20D values;
+the three decoded camera columns have the required shapes; and the output size
+is approximately 2.3 GiB. The original staging episodes remain unchanged.
+
+The current accepted input contains only `metadata.execute=true` episodes. The
+converter still does not automatically reject `metadata.execute=false`, so an
+execute-only guard remains useful hardening for future rounds.
 
 ### Keyboard and physical reset state machine
 
@@ -252,6 +256,11 @@ three-camera/20D LeRobot schema, copies the prompt as the task, writes constant
 `is_success` for every frame, and sets `done=True` only on the final frame. The
 result is then ready for `compute_returns`.
 
+Formal Round 1 conversion completed successfully on 2026-08-13 with
+`--image-writer-threads 8`. The first manual attempt was interrupted during the
+initial PyTorch import and created no output; rerunning the same command to
+completion produced and validated the dataset described above.
+
 ### Main code and command map
 
 - Policy server launcher: `toolkits/recap_r1pro/run_r1pro_policy_server.sh`
@@ -286,11 +295,12 @@ result is then ready for `compute_returns`.
 
 ### Not yet completed
 
-- [ ] Collect the formal Round 1 dataset with `execute=true`, including both
-  successful and failed real-robot episodes.
+- [x] Collect the formal Round 1 dataset with `execute=true`, including both
+  successful and failed real-robot episodes: 4 success and 10 failure episodes,
+  1,502 frames total.
 - [ ] Prevent dry-run episodes from entering formal LeRobot conversion by
   default, or place formal runs under a clean versioned rollout root.
-- [ ] Convert and validate the formal Round 1 LeRobot dataset.
+- [x] Convert and validate the formal Round 1 LeRobot v2.1 dataset.
 - [ ] Run formal Round 1 returns, Value Model training, advantage computation,
   and CFG training. Existing artifacts are smoke-test artifacts only.
 - [ ] Deploy and evaluate CFG v1 on the real robot.
@@ -302,18 +312,17 @@ result is then ready for `compute_returns`.
 
 ### Next formal experiment
 
-1. Use a new clean rollout root such as
-   `rollouts/r1pro_recap_round_001` so bring-up data cannot be mixed into formal
-   data.
-2. Start the server with the initial
-   `checkpoints/torch/pi05_r1pro_finetune_2500` policy and its matching assets.
-3. Start the rollout client with `--execute`; collect and label real success and
-   failure episodes.
-4. Audit episode counts, frame counts, `metadata.execute`, prompt, images,
-   state/action dimensions, and labels.
-5. Convert only that round to LeRobot, then run returns, Value Model,
-   advantages, and CFG training.
-6. Treat the resulting full CFG checkpoint as CFG v1 only after finite-loss,
+1. Run `compute_returns` on
+   `rollouts/lerobot/r1pro_recap_round_001` and validate all 1,502 keyed rows,
+   both success/failure terminal rewards, and the return range.
+2. Configure and train the formal Round 1 Value Model; first verify one batch,
+   then run the selected full training schedule and retain a reloadable
+   checkpoint.
+3. Compute advantages for all 1,502 frames and verify row/key uniqueness,
+   continuous values, boolean labels, and class distribution.
+4. Train the full Round 1 CFG policy from the initial R1 Pro pi0.5 checkpoint
+   using the validated advantages.
+5. Treat the resulting full CFG checkpoint as CFG v1 only after finite-loss,
    checkpoint reload, server warmup, dry-run, and real-robot validation.
 
 ### Last local verification

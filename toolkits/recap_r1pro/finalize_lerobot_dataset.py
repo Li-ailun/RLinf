@@ -42,6 +42,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repo-id", required=True)
     parser.add_argument("--fps", type=int, default=15)
     parser.add_argument("--image-writer-threads", type=int, default=8)
+    parser.add_argument(
+        "--allow-dry-run",
+        action="store_true",
+        help="Allow accepted episodes with metadata.execute != true (testing only).",
+    )
     return parser.parse_args()
 
 
@@ -58,7 +63,11 @@ def discover_episodes(input_root: Path) -> list[Path]:
     return episodes
 
 
-def load_episode(episode_dir: Path) -> tuple[dict, list[dict]]:
+def load_episode(
+    episode_dir: Path,
+    *,
+    allow_dry_run: bool = False,
+) -> tuple[dict, list[dict]]:
     """Load and strictly validate one finalized staging episode."""
     manifest_path = episode_dir / "manifest.json"
     frames_path = episode_dir / "frames.jsonl"
@@ -71,6 +80,13 @@ def load_episode(episode_dir: Path) -> tuple[dict, list[dict]]:
     expected_success = decision == "success"
     if manifest.get("is_success") is not expected_success:
         raise ValueError(f"Manifest label mismatch: {episode_dir}")
+
+    execute = manifest.get("metadata", {}).get("execute")
+    if execute is not True and not allow_dry_run:
+        raise ValueError(
+            f"Refusing dry-run/non-executed accepted episode: {episode_dir}. "
+            "Formal RECAP conversion requires metadata.execute=true."
+        )
 
     with open(frames_path, encoding="utf-8") as stream:
         frames = [json.loads(line) for line in stream if line.strip()]
@@ -143,6 +159,7 @@ def convert_dataset(
     *,
     fps: int = 15,
     image_writer_threads: int = 8,
+    allow_dry_run: bool = False,
 ) -> tuple[int, int]:
     """Convert all accepted episodes without modifying staging data."""
     input_root = input_root.expanduser().resolve()
@@ -155,7 +172,9 @@ def convert_dataset(
         raise ValueError("fps must be positive")
 
     episode_dirs = discover_episodes(input_root)
-    first_manifest, first_frames = load_episode(episode_dirs[0])
+    first_manifest, first_frames = load_episode(
+        episode_dirs[0], allow_dry_run=allow_dry_run
+    )
     del first_manifest
     image_shapes = infer_image_shapes(episode_dirs[0], first_frames[0])
     dataset = LeRobotDataset.create(
@@ -168,9 +187,18 @@ def convert_dataset(
         image_writer_threads=image_writer_threads,
     )
 
+    round_ids: set[int] = set()
+    policy_ids: set[str] = set()
     total_frames = 0
     for episode_dir in episode_dirs:
-        manifest, frames = load_episode(episode_dir)
+        manifest, frames = load_episode(
+            episode_dir, allow_dry_run=allow_dry_run
+        )
+        metadata = manifest.get("metadata", {})
+        if "round_id" in metadata:
+            round_ids.add(int(metadata["round_id"]))
+        if metadata.get("policy_id"):
+            policy_ids.add(str(metadata["policy_id"]))
         is_success = bool(manifest["is_success"])
         prompt = str(manifest["prompt"])
         for index, frame in enumerate(frames):
@@ -203,6 +231,27 @@ def convert_dataset(
             )
         dataset.save_episode()
         total_frames += len(frames)
+
+    if len(round_ids) > 1:
+        raise ValueError(f"Mixed round IDs in one conversion: {sorted(round_ids)}")
+    if len(policy_ids) > 1:
+        raise ValueError(f"Mixed policy IDs in one conversion: {sorted(policy_ids)}")
+
+    provenance = {
+        "source_input": str(input_root),
+        "round_id": next(iter(round_ids), None),
+        "policy_id": next(iter(policy_ids), None),
+        "episodes": len(episode_dirs),
+        "frames": total_frames,
+        "fps": int(fps),
+        "allow_dry_run": bool(allow_dry_run),
+    }
+    provenance_path = output_root / "meta" / "recap_provenance.json"
+    provenance_path.parent.mkdir(parents=True, exist_ok=True)
+    provenance_path.write_text(
+        json.dumps(provenance, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     return len(episode_dirs), total_frames
 
 
@@ -215,6 +264,7 @@ def main() -> None:
         args.repo_id,
         fps=args.fps,
         image_writer_threads=args.image_writer_threads,
+        allow_dry_run=args.allow_dry_run,
     )
     print(f"Converted episodes={episodes}, frames={frames}, output={args.output}")
 

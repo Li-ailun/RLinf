@@ -24,6 +24,7 @@ sys.path.insert(0, str(_TOOLKIT_DIR))
 
 from episode_staging_writer import (  # noqa: E402
     EpisodeStagingWriter,
+    ensure_round_manifest,
     recover_partial_episodes,
 )
 from keyboard_episode_controller import (  # noqa: E402
@@ -63,6 +64,17 @@ def _parse_rollout_args() -> tuple[argparse.Namespace, list[str]]:
         type=float,
         default=3.0,
         help="Minimum physical dual-arm reset duration before the next episode.",
+    )
+    parser.add_argument(
+        "--round-id",
+        type=int,
+        required=True,
+        help="Positive RECAP rollout round ID; data is isolated under round_XXX.",
+    )
+    parser.add_argument(
+        "--policy-id",
+        required=True,
+        help="Human-readable policy identifier, e.g. pi05_r1pro_finetune_2500 or cfg_v1.",
     )
     rollout_args, remaining = parser.parse_known_args()
     return rollout_args, remaining
@@ -112,8 +124,18 @@ def _make_rollout_client_class(base_module):
             *,
             rollout_root: Path,
             reset_duration_sec: float,
+            round_id: int,
+            policy_id: str,
         ):
             super().__init__(args)
+            self._round_id = int(round_id)
+            self._policy_id = str(policy_id).strip()
+            round_manifest = ensure_round_manifest(
+                rollout_root,
+                round_id=self._round_id,
+                policy_id=self._policy_id,
+                prompt=self.prompt,
+            )
             recovered = recover_partial_episodes(rollout_root)
             if recovered:
                 self.get_logger().warn(
@@ -129,6 +151,10 @@ def _make_rollout_client_class(base_module):
             self._reset_duration_sec = max(float(reset_duration_sec), 0.0)
             self._reset_deadline = None
             self._reset_status_logged = False
+            self.get_logger().info(
+                f"[round] round_{self._round_id:03d}, policy={self._policy_id}, "
+                f"root={rollout_root}, manifest={round_manifest}"
+            )
             self.get_logger().info(
                 "Episode keys: [Enter/Space] start, [S] success, [F] failure, "
                 "[D] discard, [Esc] emergency stop, [R] reset arms, [Q] quit"
@@ -166,6 +192,8 @@ def _make_rollout_client_class(base_module):
                     "rtc_execution_horizon": int(self.args.rtc_execution_horizon),
                     "rtc_max_guidance_weight": float(self.args.rtc_max_guidance_weight),
                     "reset_duration_sec": self._reset_duration_sec,
+                    "round_id": self._round_id,
+                    "policy_id": self._policy_id,
                 },
             )
             self.episode_controller.phase = EpisodePhase.RUNNING
@@ -386,7 +414,16 @@ def _make_rollout_client_class(base_module):
 def main() -> None:
     """Run the RLinf rollout node using OpenPI's proven ROS/WebSocket contract."""
     rollout_args, remaining = _parse_rollout_args()
+    if rollout_args.round_id <= 0:
+        raise ValueError("--round-id must be positive")
+    if not str(rollout_args.policy_id).strip():
+        raise ValueError("--policy-id must be non-empty")
+
     openpi_root = rollout_args.openpi_root.expanduser().resolve()
+    round_root = (
+        rollout_args.rollout_root.expanduser().resolve()
+        / f"round_{rollout_args.round_id:03d}"
+    )
     base_module = _load_openpi_client_module(openpi_root)
     args, ros_args = _parse_base_args(base_module, remaining)
     client_class = _make_rollout_client_class(base_module)
@@ -394,8 +431,10 @@ def main() -> None:
     base_module.rclpy.init(args=ros_args)
     node = client_class(
         args,
-        rollout_root=rollout_args.rollout_root,
+        rollout_root=round_root,
         reset_duration_sec=rollout_args.reset_duration_sec,
+        round_id=rollout_args.round_id,
+        policy_id=rollout_args.policy_id,
     )
     try:
         base_module.rclpy.spin(node)

@@ -30,6 +30,50 @@ CAMERA_NAMES = (
 )
 
 
+def ensure_round_manifest(
+    root: Path | str,
+    *,
+    round_id: int,
+    policy_id: str,
+    prompt: str,
+) -> Path:
+    """Create or validate immutable provenance for one rollout round."""
+    root = Path(root).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if round_id <= 0:
+        raise ValueError("round_id must be positive")
+    if not policy_id.strip():
+        raise ValueError("policy_id must be non-empty")
+    if not prompt.strip():
+        raise ValueError("prompt must be non-empty")
+
+    path = root / "round_manifest.json"
+    expected = {
+        "round_id": int(round_id),
+        "policy_id": policy_id.strip(),
+        "prompt": prompt.strip(),
+    }
+    if path.exists():
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        for key, value in expected.items():
+            if existing.get(key) != value:
+                raise RuntimeError(
+                    f"Round provenance mismatch for {path}: "
+                    f"{key}={existing.get(key)!r}, requested={value!r}. "
+                    "Use a new --round-id when changing policy or prompt."
+                )
+        return path
+
+    payload = {**expected, "created_at_ns": time.time_ns()}
+    tmp = root / f".round_manifest.{uuid.uuid4().hex}.tmp"
+    with open(tmp, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, ensure_ascii=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, path)
+    return path
+
+
 class EpisodeStagingWriter:
     """Write one episode under ``.partial`` and atomically classify it."""
 

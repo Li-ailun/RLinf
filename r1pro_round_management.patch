@@ -1,0 +1,265 @@
+--- a/toolkits/recap_r1pro/r1pro_recap_rollout_node.py
++++ b/toolkits/recap_r1pro/r1pro_recap_rollout_node.py
+@@ -24,6 +24,7 @@
+ 
+ from episode_staging_writer import (  # noqa: E402
+     EpisodeStagingWriter,
++    ensure_round_manifest,
+     recover_partial_episodes,
+ )
+ from keyboard_episode_controller import (  # noqa: E402
+@@ -63,6 +64,17 @@
+         type=float,
+         default=3.0,
+         help="Minimum physical dual-arm reset duration before the next episode.",
++    )
++    parser.add_argument(
++        "--round-id",
++        type=int,
++        required=True,
++        help="Positive RECAP rollout round ID; data is isolated under round_XXX.",
++    )
++    parser.add_argument(
++        "--policy-id",
++        required=True,
++        help="Human-readable policy identifier, e.g. pi05_r1pro_finetune_2500 or cfg_v1.",
+     )
+     rollout_args, remaining = parser.parse_known_args()
+     return rollout_args, remaining
+@@ -112,8 +124,18 @@
+             *,
+             rollout_root: Path,
+             reset_duration_sec: float,
++            round_id: int,
++            policy_id: str,
+         ):
+             super().__init__(args)
++            self._round_id = int(round_id)
++            self._policy_id = str(policy_id).strip()
++            round_manifest = ensure_round_manifest(
++                rollout_root,
++                round_id=self._round_id,
++                policy_id=self._policy_id,
++                prompt=self.prompt,
++            )
+             recovered = recover_partial_episodes(rollout_root)
+             if recovered:
+                 self.get_logger().warn(
+@@ -129,6 +151,10 @@
+             self._reset_duration_sec = max(float(reset_duration_sec), 0.0)
+             self._reset_deadline = None
+             self._reset_status_logged = False
++            self.get_logger().info(
++                f"[round] round_{self._round_id:03d}, policy={self._policy_id}, "
++                f"root={rollout_root}, manifest={round_manifest}"
++            )
+             self.get_logger().info(
+                 "Episode keys: [Enter/Space] start, [S] success, [F] failure, "
+                 "[D] discard, [Esc] emergency stop, [R] reset arms, [Q] quit"
+@@ -166,6 +192,8 @@
+                     "rtc_execution_horizon": int(self.args.rtc_execution_horizon),
+                     "rtc_max_guidance_weight": float(self.args.rtc_max_guidance_weight),
+                     "reset_duration_sec": self._reset_duration_sec,
++                    "round_id": self._round_id,
++                    "policy_id": self._policy_id,
+                 },
+             )
+             self.episode_controller.phase = EpisodePhase.RUNNING
+@@ -386,7 +414,16 @@
+ def main() -> None:
+     """Run the RLinf rollout node using OpenPI's proven ROS/WebSocket contract."""
+     rollout_args, remaining = _parse_rollout_args()
++    if rollout_args.round_id <= 0:
++        raise ValueError("--round-id must be positive")
++    if not str(rollout_args.policy_id).strip():
++        raise ValueError("--policy-id must be non-empty")
++
+     openpi_root = rollout_args.openpi_root.expanduser().resolve()
++    round_root = (
++        rollout_args.rollout_root.expanduser().resolve()
++        / f"round_{rollout_args.round_id:03d}"
++    )
+     base_module = _load_openpi_client_module(openpi_root)
+     args, ros_args = _parse_base_args(base_module, remaining)
+     client_class = _make_rollout_client_class(base_module)
+@@ -394,8 +431,10 @@
+     base_module.rclpy.init(args=ros_args)
+     node = client_class(
+         args,
+-        rollout_root=rollout_args.rollout_root,
++        rollout_root=round_root,
+         reset_duration_sec=rollout_args.reset_duration_sec,
++        round_id=rollout_args.round_id,
++        policy_id=rollout_args.policy_id,
+     )
+     try:
+         base_module.rclpy.spin(node)
+--- a/toolkits/recap_r1pro/episode_staging_writer.py
++++ b/toolkits/recap_r1pro/episode_staging_writer.py
+@@ -28,6 +28,50 @@
+     "cam_left_wrist",
+     "cam_right_wrist",
+ )
++
++
++def ensure_round_manifest(
++    root: Path | str,
++    *,
++    round_id: int,
++    policy_id: str,
++    prompt: str,
++) -> Path:
++    """Create or validate immutable provenance for one rollout round."""
++    root = Path(root).expanduser().resolve()
++    root.mkdir(parents=True, exist_ok=True)
++    if round_id <= 0:
++        raise ValueError("round_id must be positive")
++    if not policy_id.strip():
++        raise ValueError("policy_id must be non-empty")
++    if not prompt.strip():
++        raise ValueError("prompt must be non-empty")
++
++    path = root / "round_manifest.json"
++    expected = {
++        "round_id": int(round_id),
++        "policy_id": policy_id.strip(),
++        "prompt": prompt.strip(),
++    }
++    if path.exists():
++        existing = json.loads(path.read_text(encoding="utf-8"))
++        for key, value in expected.items():
++            if existing.get(key) != value:
++                raise RuntimeError(
++                    f"Round provenance mismatch for {path}: "
++                    f"{key}={existing.get(key)!r}, requested={value!r}. "
++                    "Use a new --round-id when changing policy or prompt."
++                )
++        return path
++
++    payload = {**expected, "created_at_ns": time.time_ns()}
++    tmp = root / f".round_manifest.{uuid.uuid4().hex}.tmp"
++    with open(tmp, "w", encoding="utf-8") as stream:
++        json.dump(payload, stream, ensure_ascii=False, indent=2)
++        stream.flush()
++        os.fsync(stream.fileno())
++    os.replace(tmp, path)
++    return path
+ 
+ 
+ class EpisodeStagingWriter:
+--- a/toolkits/recap_r1pro/finalize_lerobot_dataset.py
++++ b/toolkits/recap_r1pro/finalize_lerobot_dataset.py
+@@ -42,6 +42,11 @@
+     parser.add_argument("--repo-id", required=True)
+     parser.add_argument("--fps", type=int, default=15)
+     parser.add_argument("--image-writer-threads", type=int, default=8)
++    parser.add_argument(
++        "--allow-dry-run",
++        action="store_true",
++        help="Allow accepted episodes with metadata.execute != true (testing only).",
++    )
+     return parser.parse_args()
+ 
+ 
+@@ -58,7 +63,11 @@
+     return episodes
+ 
+ 
+-def load_episode(episode_dir: Path) -> tuple[dict, list[dict]]:
++def load_episode(
++    episode_dir: Path,
++    *,
++    allow_dry_run: bool = False,
++) -> tuple[dict, list[dict]]:
+     """Load and strictly validate one finalized staging episode."""
+     manifest_path = episode_dir / "manifest.json"
+     frames_path = episode_dir / "frames.jsonl"
+@@ -71,6 +80,13 @@
+     expected_success = decision == "success"
+     if manifest.get("is_success") is not expected_success:
+         raise ValueError(f"Manifest label mismatch: {episode_dir}")
++
++    execute = manifest.get("metadata", {}).get("execute")
++    if execute is not True and not allow_dry_run:
++        raise ValueError(
++            f"Refusing dry-run/non-executed accepted episode: {episode_dir}. "
++            "Formal RECAP conversion requires metadata.execute=true."
++        )
+ 
+     with open(frames_path, encoding="utf-8") as stream:
+         frames = [json.loads(line) for line in stream if line.strip()]
+@@ -143,6 +159,7 @@
+     *,
+     fps: int = 15,
+     image_writer_threads: int = 8,
++    allow_dry_run: bool = False,
+ ) -> tuple[int, int]:
+     """Convert all accepted episodes without modifying staging data."""
+     input_root = input_root.expanduser().resolve()
+@@ -155,7 +172,9 @@
+         raise ValueError("fps must be positive")
+ 
+     episode_dirs = discover_episodes(input_root)
+-    first_manifest, first_frames = load_episode(episode_dirs[0])
++    first_manifest, first_frames = load_episode(
++        episode_dirs[0], allow_dry_run=allow_dry_run
++    )
+     del first_manifest
+     image_shapes = infer_image_shapes(episode_dirs[0], first_frames[0])
+     dataset = LeRobotDataset.create(
+@@ -168,9 +187,18 @@
+         image_writer_threads=image_writer_threads,
+     )
+ 
++    round_ids: set[int] = set()
++    policy_ids: set[str] = set()
+     total_frames = 0
+     for episode_dir in episode_dirs:
+-        manifest, frames = load_episode(episode_dir)
++        manifest, frames = load_episode(
++            episode_dir, allow_dry_run=allow_dry_run
++        )
++        metadata = manifest.get("metadata", {})
++        if "round_id" in metadata:
++            round_ids.add(int(metadata["round_id"]))
++        if metadata.get("policy_id"):
++            policy_ids.add(str(metadata["policy_id"]))
+         is_success = bool(manifest["is_success"])
+         prompt = str(manifest["prompt"])
+         for index, frame in enumerate(frames):
+@@ -203,6 +231,27 @@
+             )
+         dataset.save_episode()
+         total_frames += len(frames)
++
++    if len(round_ids) > 1:
++        raise ValueError(f"Mixed round IDs in one conversion: {sorted(round_ids)}")
++    if len(policy_ids) > 1:
++        raise ValueError(f"Mixed policy IDs in one conversion: {sorted(policy_ids)}")
++
++    provenance = {
++        "source_input": str(input_root),
++        "round_id": next(iter(round_ids), None),
++        "policy_id": next(iter(policy_ids), None),
++        "episodes": len(episode_dirs),
++        "frames": total_frames,
++        "fps": int(fps),
++        "allow_dry_run": bool(allow_dry_run),
++    }
++    provenance_path = output_root / "meta" / "recap_provenance.json"
++    provenance_path.parent.mkdir(parents=True, exist_ok=True)
++    provenance_path.write_text(
++        json.dumps(provenance, ensure_ascii=False, indent=2),
++        encoding="utf-8",
++    )
+     return len(episode_dirs), total_frames
+ 
+ 
+@@ -215,6 +264,7 @@
+         args.repo_id,
+         fps=args.fps,
+         image_writer_threads=args.image_writer_threads,
++        allow_dry_run=args.allow_dry_run,
+     )
+     print(f"Converted episodes={episodes}, frames={frames}, output={args.output}")
+ 

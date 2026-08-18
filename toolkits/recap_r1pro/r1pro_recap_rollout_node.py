@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 # Copyright 2026 The RLinf Authors.
-#
 # Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
 
-"""R1 Pro ROS rollout client with RTC and operator episode classification."""
+"""R1 Pro RECAP collector: autonomous rollout plus VR intervention trajectories."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -22,17 +19,24 @@ import numpy as np
 _TOOLKIT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TOOLKIT_DIR))
 
-from episode_staging_writer import (  # noqa: E402
-    EpisodeStagingWriter,
-    ensure_round_manifest,
-    recover_partial_episodes,
-)
+from episode_staging_writer import EpisodeStagingWriter, ensure_round_manifest, recover_partial_episodes  # noqa: E402
 from keyboard_episode_controller import (  # noqa: E402
     ControlAction,
+    EpisodeDisposition,
     EpisodeKeyboardController,
     EpisodePhase,
     TerminalKeyReader,
 )
+from recap_vr_bridge import R1ProRecapVRBridge, R1ProVRRosConfig  # noqa: E402
+
+RESET_OVERRIDE_REASON = "recap_keyboard_home_reset"
+RESET_ARM_POSITIONS = (0.25, 0.0, 0.0, -2.018, 0.0, 0.0, 0.0)
+RESET_LEFT_ARM_NAMES = tuple(f"left_arm_joint{i}" for i in range(1, 8))
+RESET_RIGHT_ARM_NAMES = tuple(f"right_arm_joint{i}" for i in range(1, 8))
+RESET_LEFT_GRIPPER_NAMES = ("R1PRO_left_gripper_joint",)
+RESET_RIGHT_GRIPPER_NAMES = ("R1PRO_right_gripper_joint",)
+RESET_GRIPPER_POSITION = 100.0
+RESET_RATE_HZ = 20.0
 
 
 def _load_openpi_client_module(openpi_root: Path):
@@ -59,29 +63,18 @@ def _parse_rollout_args() -> tuple[argparse.Namespace, list[str]]:
         type=Path,
         default=Path("/home/lixiang/PROJECT/RLinf/rollouts/r1pro_recap"),
     )
-    parser.add_argument(
-        "--reset-duration-sec",
-        type=float,
-        default=3.0,
-        help="Minimum physical dual-arm reset duration before the next episode.",
-    )
-    parser.add_argument(
-        "--round-id",
-        type=int,
-        required=True,
-        help="Positive RECAP rollout round ID; data is isolated under round_XXX.",
-    )
-    parser.add_argument(
-        "--policy-id",
-        required=True,
-        help="Human-readable policy identifier, e.g. pi05_r1pro_finetune_2500 or cfg_v1.",
-    )
+    parser.add_argument("--reset-duration-sec", type=float, default=3.0)
+    parser.add_argument("--round-id", type=int, required=True)
+    parser.add_argument("--policy-id", required=True)
+    parser.add_argument("--mode-service-wait-seconds", type=float, default=15.0)
+    parser.add_argument("--allow-missing-mode-service", action="store_true")
+    parser.add_argument("--vr-target-max-age-sec", type=float, default=0.2)
+    parser.add_argument("--vr-target-max-skew-sec", type=float, default=0.1)
     rollout_args, remaining = parser.parse_known_args()
     return rollout_args, remaining
 
 
 def _parse_base_args(module, remaining: list[str]):
-    """Parse OpenPI arguments and separate ROS-specific arguments."""
     original = sys.argv
     try:
         sys.argv = [original[0], *remaining]
@@ -93,30 +86,9 @@ def _parse_base_args(module, remaining: list[str]):
     return parsed, []
 
 
-RESET_ARM_POSITIONS = (0.25, 0.0, 0.0, -2.018, 0.0, 0.0, 0.0)
-RESET_LEFT_ARM_NAMES = (
-    "left_arm_joint1",
-    "left_arm_joint2",
-    "left_arm_joint3",
-    "left_arm_joint4",
-    "left_arm_joint5",
-    "left_arm_joint6",
-    "left_arm_joint7",
-)
-RESET_RIGHT_ARM_NAMES = (
-    "right_arm_joint1",
-    "right_arm_joint2",
-    "right_arm_joint3",
-    "right_arm_joint4",
-    "right_arm_joint5",
-    "right_arm_joint6",
-    "right_arm_joint7",
-)
-
-
 def _make_rollout_client_class(base_module):
     class R1ProRecapRolloutClient(base_module.R1ProRosOpenPIClient):
-        """Add classified episode recording around the validated OpenPI client."""
+        """One process owns POLICY↔VR control, raw staging, reset, and A/D routing."""
 
         def __init__(
             self,
@@ -126,6 +98,10 @@ def _make_rollout_client_class(base_module):
             reset_duration_sec: float,
             round_id: int,
             policy_id: str,
+            mode_service_wait_seconds: float,
+            allow_missing_mode_service: bool,
+            vr_target_max_age_sec: float,
+            vr_target_max_skew_sec: float,
         ):
             super().__init__(args)
             self._round_id = int(round_id)
@@ -138,9 +114,8 @@ def _make_rollout_client_class(base_module):
             )
             recovered = recover_partial_episodes(rollout_root)
             if recovered:
-                self.get_logger().warn(
-                    f"Recovered {len(recovered)} incomplete episodes as discarded"
-                )
+                self.get_logger().warning(f"Recovered {len(recovered)} incomplete attempts into discarded/")
+
             self.episode_writer = EpisodeStagingWriter(rollout_root)
             self.episode_controller = EpisodeKeyboardController()
             self.key_reader = TerminalKeyReader()
@@ -148,17 +123,97 @@ def _make_rollout_client_class(base_module):
             self._minimum_valid_request_id = 1
             self._shutdown_started = False
             self._last_step_record = None
-            self._reset_duration_sec = max(float(reset_duration_sec), 0.0)
-            self._reset_deadline = None
-            self._reset_status_logged = False
+            self._last_policy_publish_succeeded = False
+            self._last_policy_publish_monotonic_ns = None
+            self._last_policy_publish_monotonic_ns: int | None = None
+            self._control_tick_index = -1
+            self._current_control_tick_index = -1
+            self._current_tick_monotonic_ns = 0
+            self._current_tick_wall_ns = 0
+            self._current_control_generation = -1
+            self._last_gate_log_ns = 0
+            self._last_intervention_rejection_log_ns = 0
+            self._reset_duration_sec = max(float(reset_duration_sec), 0.1)
+            self._vr_target_max_age_sec = float(vr_target_max_age_sec)
+            self._vr_target_max_skew_sec = float(vr_target_max_skew_sec)
+            self._reset_thread: threading.Thread | None = None
+            self._reset_done = threading.Event()
+            self._reset_error: str | None = None
+            self._reset_override_active = False
+            self._emergency_active = False
+
+            bridge_config = R1ProVRRosConfig(
+                gripper_target_type=args.gripper_target_type,
+                service_wait_seconds=float(mode_service_wait_seconds),
+                require_switch_service=not allow_missing_mode_service,
+                target_max_age_seconds=float(vr_target_max_age_sec),
+                target_max_skew_seconds=float(vr_target_max_skew_sec),
+            )
+            self.bridge = R1ProRecapVRBridge(
+                self,
+                config=bridge_config,
+                transition_callback=self._on_mode_transition,
+            )
+
+            self._reset_left_arm_pub = self.create_publisher(
+                base_module.JointState,
+                "/motion_target/target_joint_state_arm_left",
+                10,
+            )
+            self._reset_right_arm_pub = self.create_publisher(
+                base_module.JointState,
+                "/motion_target/target_joint_state_arm_right",
+                10,
+            )
+            self._reset_left_gripper_pub = self.create_publisher(
+                base_module.JointState,
+                "/motion_target/target_position_gripper_left",
+                10,
+            )
+            self._reset_right_gripper_pub = self.create_publisher(
+                base_module.JointState,
+                "/motion_target/target_position_gripper_right",
+                10,
+            )
+
             self.get_logger().info(
                 f"[round] round_{self._round_id:03d}, policy={self._policy_id}, "
                 f"root={rollout_root}, manifest={round_manifest}"
             )
             self.get_logger().info(
-                "Episode keys: [Enter/Space] start, [S] success, [F] failure, "
-                "[D] discard, [Esc] emergency stop, [R] reset arms, [Q] quit"
+                "Keys: Enter/Space=start; S/F=final outcome (required for every accepted episode); "
+                "R=end attempt + 3s reset; after reset A=accept, D=discard, Q=discard+quit; Esc=e-stop"
             )
+            self.get_logger().info(
+                "VR intervention: native Mode 0; record 15 Hz observations with absolute 20D intervention_action. "
+                "No policy shadow inference or shadow policy action is recorded."
+            )
+
+        # ------------------------------------------------------------------
+        # Mode transitions and control loop
+        # ------------------------------------------------------------------
+        def _on_mode_transition(self, transition, control_generation: int) -> None:
+            self._invalidate_policy_state()
+            if transition.takeover_started:
+                if self.episode_writer.active and self.episode_controller.phase == EpisodePhase.RUNNING:
+                    self.episode_writer.start_intervention_segment(
+                        control_generation=control_generation,
+                        started_at_ns=time.time_ns(),
+                        started_monotonic_ns=time.monotonic_ns(),
+                    )
+                self.get_logger().info(
+                    f"[MODE 0] intervention started generation={control_generation}; old policy chunk invalidated"
+                )
+            elif transition.takeover_ended:
+                if self.episode_writer.active:
+                    self.episode_writer.end_intervention_segment(
+                        reason="vr_released",
+                        finished_at_ns=time.time_ns(),
+                        finished_monotonic_ns=time.monotonic_ns(),
+                    )
+                self.get_logger().info(
+                    f"[POLICY] VR released generation={control_generation}; next policy action must come from a fresh query"
+                )
 
         def _control_timer(self):
             for key in self.key_reader.poll():
@@ -167,20 +222,113 @@ def _make_rollout_client_class(base_module):
                     self._handle_control_event(event)
 
             if self.episode_controller.phase == EpisodePhase.RESETTING:
-                self._publish_reset_targets()
-                self._maybe_complete_reset()
+                self._maybe_finish_reset()
                 return
             if self.episode_controller.phase != EpisodePhase.RUNNING:
                 return
-            super()._control_timer()
 
+            # One RUNNING callback is one nominal behavior tick.  Every recorded
+            # POLICY/intervention frame is stamped with this same tick identity;
+            # missing behavior on any tick is therefore detectable at conversion.
+            self._control_tick_index += 1
+            self._current_control_tick_index = self._control_tick_index
+            self._current_tick_monotonic_ns = time.monotonic_ns()
+            self._current_tick_wall_ns = time.time_ns()
+
+            now_ns = self._current_tick_monotonic_ns
+            decision = self.bridge.gate.decide(now_ns=now_ns)
+            self._current_control_generation = int(decision.snapshot.generation)
+            if decision.intervention_active:
+                generation = decision.snapshot.generation
+                # start_intervention_segment is idempotent for the same generation.
+                if self.episode_writer.active:
+                    self.episode_writer.start_intervention_segment(
+                        control_generation=generation,
+                        started_at_ns=self._current_tick_wall_ns,
+                        started_monotonic_ns=self._current_tick_monotonic_ns,
+                    )
+                if not self.bridge.is_mode_acknowledged(
+                    use_vr_mode=True,
+                    control_generation=generation,
+                ):
+                    return
+                self._record_intervention_cycle(now_ns=now_ns, control_generation=generation)
+                return
+
+            if decision.publish_policy_action:
+                if not self.bridge.is_mode_acknowledged(
+                    use_vr_mode=False,
+                    control_generation=decision.snapshot.generation,
+                ):
+                    return
+                # Existing OpenPI client remains owner of observation construction,
+                # RTC, async inference, safety filtering, and policy action formatting.
+                super()._control_timer()
+                return
+
+            # Missing/stale heartbeat: fail closed and invalidate executable policy state.
+            if self.action_chunk_raw is not None or self.async_next_chunk is not None:
+                self._invalidate_policy_state()
+            if now_ns - self._last_gate_log_ns >= 1_000_000_000:
+                self._last_gate_log_ns = now_ns
+                self.get_logger().warning(f"[control] policy blocked: {decision.blocked_reason}")
+
+        def _record_intervention_cycle(self, *, now_ns: int, control_generation: int) -> None:
+            if not self._ready():
+                return
+            obs = self._build_obs()
+            capture = self.bridge.capture_intervention_action(now_ns=now_ns)
+            if not (
+                capture.valid
+                and capture.strict_training_valid
+                and capture.values is not None
+                and capture.control_generation == control_generation
+            ):
+                self.episode_writer.note_invalid_intervention_action()
+                if now_ns - self._last_intervention_rejection_log_ns >= 1_000_000_000:
+                    self._last_intervention_rejection_log_ns = now_ns
+                    self.get_logger().warning(
+                        f"[intervention] waiting for strict 20D intervention_action: {capture.reason}"
+                    )
+                return
+            try:
+                self.episode_writer.append_intervention_frame(
+                    images={name: np.asarray(image).copy() for name, image in obs["images"].items()},
+                    state20=np.asarray(obs["state"], dtype=np.float32),
+                    intervention_action20=np.asarray(capture.values, dtype=np.float32),
+                    timestamp_ns=self._current_tick_wall_ns,
+                    monotonic_timestamp_ns=self._current_tick_monotonic_ns,
+                    control_tick_index=self._current_control_tick_index,
+                    control_generation=control_generation,
+                    intervention_action_timestamp_ns=int(capture.timestamp_ns),
+                )
+            except Exception as error:
+                self.get_logger().error(f"[intervention] recording failed: {error}")
+                self._enter_emergency_stop(f"intervention_recording_failure:{type(error).__name__}")
+
+        # ------------------------------------------------------------------
+        # Keyboard lifecycle: S/F -> R -> A/D/Q
+        # ------------------------------------------------------------------
         def _start_episode(self) -> bool:
             if not self._ready():
+                self.get_logger().error("Cannot start: cameras or R1 Pro joint feedback are not ready")
+                return False
+            decision = self.bridge.gate.decide()
+            if not decision.publish_policy_action or not self.bridge.is_mode_acknowledged(
+                use_vr_mode=False,
+                control_generation=decision.snapshot.generation,
+            ):
                 self.get_logger().error(
-                    "Cannot start: cameras or R1 Pro joint feedback are not ready"
+                    "Cannot start: R1 Pro must be in fresh acknowledged POLICY mode before Enter/Space"
                 )
                 return False
             self._invalidate_policy_state()
+            self._emergency_active = False
+            self._control_tick_index = -1
+            self._current_control_tick_index = -1
+            self._current_tick_monotonic_ns = 0
+            self._current_tick_wall_ns = 0
+            self._current_control_generation = int(decision.snapshot.generation)
             episode_id = self.episode_writer.start(
                 prompt=self.prompt,
                 metadata={
@@ -194,9 +342,14 @@ def _make_rollout_client_class(base_module):
                     "reset_duration_sec": self._reset_duration_sec,
                     "round_id": self._round_id,
                     "policy_id": self._policy_id,
+                    "intervention_action_semantics": "mode0_absolute_robot_facing_target20",
+                    "intervention_record_rate_hz": float(self.args.rate_hz),
+                    "temporal_stitch_rate_hz": float(self.args.rate_hz),
+                    "temporal_stitch_clock": "monotonic_ns",
+                    "vr_target_max_age_sec": self._vr_target_max_age_sec,
+                    "vr_target_max_skew_sec": self._vr_target_max_skew_sec,
                 },
             )
-            self.episode_controller.phase = EpisodePhase.RUNNING
             self.get_logger().info(f"[episode] started {episode_id}")
             return True
 
@@ -206,87 +359,191 @@ def _make_rollout_client_class(base_module):
                     self.episode_controller.phase = EpisodePhase.READY
                 return
 
-            if event.action == ControlAction.FINALIZE:
-                self._hold_and_invalidate()
-                try:
-                    destination = self.episode_writer.finalize(event.decision)
-                except Exception as error:
-                    self.get_logger().error(f"Episode finalize failed: {error}")
-                    self.episode_controller.handle_key("\x1b")
-                    return
-                self.get_logger().info(
-                    f"[episode] {event.decision.value}: {destination}"
-                )
-                self.episode_controller.complete_finalize()
-                self.get_logger().info(
-                    "[episode] press R to reset both arms for "
-                    f"{self._reset_duration_sec:.1f}s"
-                )
+            if event.action == ControlAction.SET_OUTCOME:
+                self.get_logger().info(f"[episode] outcome marked: {event.outcome.value.upper()}")
+                return
+
+            if event.action == ControlAction.REQUEST_RESET:
+                self._request_episode_reset()
+                return
+
+            if event.action == ControlAction.DISPOSITION:
+                self._finalize_disposition(event.disposition)
                 return
 
             if event.action == ControlAction.EMERGENCY_STOP:
-                self._hold_and_invalidate()
-                destination = self.episode_writer.abort_to_discarded(
-                    "operator_emergency_stop"
-                )
-                self.get_logger().error(
-                    f"[episode] EMERGENCY STOP; partial data={destination}"
-                )
-                return
-
-            if event.action == ControlAction.RESET:
-                self._invalidate_policy_state()
-                self._reset_deadline = time.monotonic() + self._reset_duration_sec
-                self._reset_status_logged = False
-                self.get_logger().info(
-                    "[episode] dual-arm reset started; inference and recording paused"
-                )
+                self._enter_emergency_stop("operator_emergency_stop")
                 return
 
             if event.action == ControlAction.QUIT:
                 self._request_shutdown()
 
-        def _publish_reset_targets(self) -> None:
-            """Publish the fixed dual-arm reset targets during the reset phase."""
-            if not self.execute:
-                if not self._reset_status_logged:
-                    self.get_logger().info(
-                        "[episode] dry-run reset: no robot targets published"
-                    )
-                    self._reset_status_logged = True
+        def _request_episode_reset(self) -> None:
+            if not self.episode_writer.active:
+                self.get_logger().warning("[RESET] no active episode")
                 return
-            stamp = self.get_clock().now().to_msg()
-            left = base_module.JointState()
-            left.header.stamp = stamp
-            left.header.frame_id = "base_link"
-            left.name = list(RESET_LEFT_ARM_NAMES)
-            left.position = list(RESET_ARM_POSITIONS)
-            right = base_module.JointState()
-            right.header.stamp = stamp
-            right.header.frame_id = "base_link"
-            right.name = list(RESET_RIGHT_ARM_NAMES)
-            right.position = list(RESET_ARM_POSITIONS)
-            self.pub_left_arm.publish(left)
-            self.pub_right_arm.publish(right)
-
-        def _maybe_complete_reset(self) -> None:
-            if self._reset_deadline is None or time.monotonic() < self._reset_deadline:
+            if (
+                self.episode_controller.phase == EpisodePhase.RUNNING
+                and self.episode_controller.outcome is None
+            ):
+                self.get_logger().warning(
+                    "[RESET] every episode requires S or F before R, including correction episodes"
+                )
                 return
-            if not self._ready():
-                if not self._reset_status_logged:
-                    self.get_logger().warn(
-                        "[episode] reset duration elapsed; waiting for camera and "
-                        "joint feedback before starting the next episode"
-                    )
-                    self._reset_status_logged = True
+            result = self.bridge.begin_policy_control_override(
+                RESET_OVERRIDE_REASON,
+                now_ns=time.monotonic_ns(),
+            )
+            if not result.published:
+                self.get_logger().warning(
+                    f"[RESET] R ignored: reset requires fresh acknowledged POLICY control; {result.blocked_reason}"
+                )
                 return
-            self._reset_deadline = None
-            self.episode_controller.complete_reset()
+            self._reset_override_active = True
+            self.episode_writer.end_intervention_segment(reason="episode_reset_started")
+            self._invalidate_policy_state()
+            self.episode_controller.begin_reset()
+            self._reset_done.clear()
+            self._reset_error = None
+            self._reset_thread = threading.Thread(
+                target=self._run_reset_worker,
+                daemon=True,
+                name="r1pro-recap-reset",
+            )
+            self._reset_thread.start()
             self.get_logger().info(
-                "[episode] dual-arm reset complete; press Enter/Space to start "
-                "the next episode"
+                f"[RESET] started: both arms + both grippers, {RESET_RATE_HZ:g} Hz for {self._reset_duration_sec:.1f}s"
             )
 
+        def _run_reset_worker(self) -> None:
+            period = 1.0 / RESET_RATE_HZ
+            limit = max(1, int(np.ceil(self._reset_duration_sec * RESET_RATE_HZ)))
+            next_tick = time.monotonic()
+            try:
+                for _ in range(limit):
+                    if self._shutdown_started:
+                        self._reset_error = "collector_shutdown"
+                        break
+                    result = self.bridge.publish_control_override_if_allowed(
+                        self._publish_reset_targets,
+                        reason=RESET_OVERRIDE_REASON,
+                        now_ns=time.monotonic_ns(),
+                    )
+                    if not result.published:
+                        self._reset_error = result.blocked_reason or "reset_publish_blocked"
+                        break
+                    next_tick += period
+                    time.sleep(max(0.0, next_tick - time.monotonic()))
+            except Exception as exc:
+                self._reset_error = f"reset_exception:{type(exc).__name__}:{exc}"
+            finally:
+                self._invalidate_policy_state()
+                self._reset_done.set()
+
+        def _maybe_finish_reset(self) -> None:
+            if not self._reset_done.is_set():
+                return
+            thread = self._reset_thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=0.1)
+            self._reset_thread = None
+            if self._reset_error is not None:
+                self.get_logger().error(f"[RESET] aborted: {self._reset_error}")
+                if self._reset_override_active:
+                    self.bridge.end_policy_control_override(RESET_OVERRIDE_REASON)
+                    self._reset_override_active = False
+                self.episode_controller.phase = EpisodePhase.EMERGENCY_STOP
+                return
+            self.episode_controller.complete_reset()
+            self.get_logger().info(
+                "[RESET] completed. Policy remains blocked. Press A accept, D discard, or Q discard+quit."
+            )
+
+        def _finalize_disposition(self, disposition: EpisodeDisposition) -> None:
+            if not self.episode_writer.active:
+                self.get_logger().error("[episode] no active episode to finalize")
+                return
+            if disposition == EpisodeDisposition.ACCEPT and self._emergency_active:
+                self.get_logger().error("[episode] emergency-stop attempt cannot be accepted; press D or Q")
+                return
+            if (
+                disposition == EpisodeDisposition.ACCEPT
+                and self.episode_writer.has_intervention
+                and self.episode_writer.intervention_frame_count <= 0
+            ):
+                self.get_logger().error(
+                    "[episode] correction attempt has no valid intervention_action frames; cannot accept. Press D or Q."
+                )
+                return
+            try:
+                if disposition == EpisodeDisposition.ACCEPT:
+                    outcome = None if self.episode_controller.outcome is None else self.episode_controller.outcome.value
+                    destination = self.episode_writer.finalize_accept(outcome=outcome)
+                    self.get_logger().info(f"[ACCEPTED] {destination}")
+                else:
+                    reason = "operator_discard" if disposition == EpisodeDisposition.DISCARD else "operator_quit"
+                    destination = self.episode_writer.finalize_discard(reason=reason)
+                    self.get_logger().info(f"[DISCARDED] {destination}")
+            except Exception as error:
+                self.get_logger().error(f"Episode finalization failed: {error}")
+                return
+
+            if self._reset_override_active:
+                self.bridge.end_policy_control_override(RESET_OVERRIDE_REASON)
+                self._reset_override_active = False
+            quit_round = disposition == EpisodeDisposition.QUIT
+            self.episode_controller.complete_disposition(quit_round=quit_round)
+            self._emergency_active = False
+            if quit_round:
+                self._request_shutdown()
+            else:
+                self.get_logger().info("[episode] READY; press Enter/Space for the next attempt")
+
+        def _enter_emergency_stop(self, reason: str) -> None:
+            self._emergency_active = True
+            self._invalidate_policy_state()
+            if self.execute and self._ready():
+                with contextlib.suppress(Exception):
+                    self._publish_action20(self._build_state20())
+            self.get_logger().error(
+                f"[episode] EMERGENCY STOP: {reason}. Release VR if needed, press R, then D or Q."
+            )
+
+        # ------------------------------------------------------------------
+        # Reset target publication
+        # ------------------------------------------------------------------
+        @staticmethod
+        def _joint_message(names, positions, *, frame_id: str = ""):
+            message = base_module.JointState()
+            message.header.stamp.sec = 0
+            message.header.stamp.nanosec = 0
+            message.header.frame_id = frame_id
+            message.name = list(names)
+            message.position = list(positions)
+            message.velocity = []
+            message.effort = []
+            return message
+
+        def _publish_reset_targets(self) -> None:
+            if not self.execute:
+                return
+            arm = tuple(float(v) for v in RESET_ARM_POSITIONS)
+            self._reset_left_arm_pub.publish(
+                self._joint_message(RESET_LEFT_ARM_NAMES, arm, frame_id="base_link")
+            )
+            self._reset_right_arm_pub.publish(
+                self._joint_message(RESET_RIGHT_ARM_NAMES, arm, frame_id="base_link")
+            )
+            self._reset_left_gripper_pub.publish(
+                self._joint_message(RESET_LEFT_GRIPPER_NAMES, (RESET_GRIPPER_POSITION,))
+            )
+            self._reset_right_gripper_pub.publish(
+                self._joint_message(RESET_RIGHT_GRIPPER_NAMES, (RESET_GRIPPER_POSITION,))
+            )
+
+        # ------------------------------------------------------------------
+        # Policy recording + final publish gate
+        # ------------------------------------------------------------------
         def _record_step(self, raw_action, safe_action, safety_summary: str):
             super()._record_step(raw_action, safe_action, safety_summary)
             self._last_step_record = (
@@ -295,46 +552,60 @@ def _make_rollout_client_class(base_module):
                 str(safety_summary),
             )
 
+        def _publish_action20(self, action20: np.ndarray) -> None:
+            self._last_policy_publish_succeeded = False
+            self._last_policy_publish_monotonic_ns = None
+
+            def publish_and_stamp(action: np.ndarray) -> None:
+                super(R1ProRecapRolloutClient, self)._publish_action20(action)
+                self._last_policy_publish_monotonic_ns = time.monotonic_ns()
+
+            result = self.bridge.publish_policy_action_if_allowed(
+                action20,
+                publish_and_stamp,
+                expected_control_generation=self._current_control_generation,
+            )
+            self._last_policy_publish_succeeded = bool(result.published)
+            if not result.published:
+                now_ns = time.monotonic_ns()
+                if now_ns - self._last_gate_log_ns >= 1_000_000_000:
+                    self._last_gate_log_ns = now_ns
+                    self.get_logger().warning(f"[policy] publish blocked: {result.blocked_reason}")
+
         def _publish_one_action(self, raw_action20, obs: dict, now: float):
             chunk_index = max(int(self.action_index) - 1, 0)
+            self._last_policy_publish_succeeded = False
             super()._publish_one_action(raw_action20, obs, now)
-            if not self.episode_writer.active or self._last_step_record is None:
+            if (
+                not self._last_policy_publish_succeeded
+                or not self.episode_writer.active
+                or self._last_step_record is None
+            ):
                 return
             raw_action, safe_action, safety_summary = self._last_step_record
+            if self._last_policy_publish_monotonic_ns is None:
+                self._enter_emergency_stop("policy_publish_timestamp_missing")
+                return
             try:
                 self.episode_writer.append_frame(
-                    images={
-                        name: np.asarray(image).copy()
-                        for name, image in obs["images"].items()
-                    },
+                    images={name: np.asarray(image).copy() for name, image in obs["images"].items()},
                     state20=np.asarray(obs["state"], dtype=np.float32),
                     action20=safe_action,
                     raw_action20=raw_action,
-                    timestamp_ns=time.time_ns(),
+                    timestamp_ns=self._current_tick_wall_ns,
+                    monotonic_timestamp_ns=self._current_tick_monotonic_ns,
+                    control_tick_index=self._current_control_tick_index,
+                    control_generation=self._current_control_generation,
+                    policy_publish_monotonic_ns=int(self._last_policy_publish_monotonic_ns),
                     safety=safety_summary,
                     action_chunk_index=chunk_index,
                     policy_query_id=int(self.query_count),
                 )
             except Exception as error:
-                self.get_logger().error(
-                    f"[episode] recording failed; entering emergency stop: {error}"
-                )
-                self.episode_controller.phase = EpisodePhase.EMERGENCY_STOP
-                self._hold_and_invalidate()
-                destination = self.episode_writer.abort_to_discarded(
-                    f"recording_failure:{type(error).__name__}"
-                )
-                self.get_logger().error(
-                    f"[episode] partial data preserved at {destination}"
-                )
+                self.get_logger().error(f"[episode] policy-frame recording failed: {error}")
+                self._enter_emergency_stop(f"policy_recording_failure:{type(error).__name__}")
 
-        def _async_query_worker(
-            self,
-            request_id: int,
-            obs: dict,
-            reason: str,
-            action_index_at_request: int,
-        ):
+        def _async_query_worker(self, request_id: int, obs: dict, reason: str, action_index_at_request: int):
             started = time.monotonic()
             try:
                 actions = self._query_policy(obs)
@@ -353,37 +624,26 @@ def _make_rollout_client_class(base_module):
                         self.async_next_info = info
                         self.async_completed_count += 1
                         if reason != "initial":
-                            self.rtc_latency_max_ms = max(
-                                self.rtc_latency_max_ms,
-                                elapsed_ms,
-                            )
+                            self.rtc_latency_max_ms = max(self.rtc_latency_max_ms, elapsed_ms)
                     self.async_inflight = False
                     self.async_failure_count = 0
                     self.async_next_retry_time = 0.0
                     self.async_last_error = None
                 if stale:
-                    self.get_logger().info(
-                        f"[async] discarded stale policy query #{request_id}"
-                    )
+                    self.get_logger().info(f"[async] discarded stale policy query #{request_id}")
                 else:
                     self.get_logger().info(
-                        f"[async] policy query #{request_id} ready: "
-                        f"shape={actions.shape}, elapsed_ms={elapsed_ms:.1f}, "
-                        f"reason={reason}"
+                        f"[async] policy query #{request_id} ready: shape={actions.shape}, "
+                        f"elapsed_ms={elapsed_ms:.1f}, reason={reason}"
                     )
             except Exception as error:
                 with self.async_lock:
                     self.async_inflight = False
                     self.async_last_error = repr(error)
                     self.async_failure_count += 1
-                    backoff = min(
-                        2.0,
-                        0.25 * (2 ** min(self.async_failure_count - 1, 3)),
-                    )
+                    backoff = min(2.0, 0.25 * (2 ** min(self.async_failure_count - 1, 3)))
                     self.async_next_retry_time = time.monotonic() + backoff
-                self.get_logger().error(
-                    f"[async] policy query #{request_id} failed: {error}"
-                )
+                self.get_logger().error(f"[async] policy query #{request_id} failed: {error}")
 
         def _invalidate_policy_state(self) -> None:
             with self.async_lock:
@@ -392,38 +652,46 @@ def _make_rollout_client_class(base_module):
                 self.async_next_info = None
             self.action_chunk_raw = None
             self.action_index = 0
+            if hasattr(self, "last_safe_action20"):
+                self.last_safe_action20 = None
             self._last_step_record = None
-
-        def _hold_and_invalidate(self) -> None:
-            self._invalidate_policy_state()
-            if self.execute and self._ready():
-                self._publish_action20(self._build_state20())
+            self._last_policy_publish_succeeded = False
+            self._last_policy_publish_monotonic_ns = None
 
         def _request_shutdown(self):
             if self._shutdown_started:
                 return
             self._shutdown_started = True
-            self._hold_and_invalidate()
+            self._invalidate_policy_state()
+            if self._reset_thread is not None and self._reset_thread is not threading.current_thread():
+                self._reset_thread.join(timeout=self._reset_duration_sec + 1.0)
+            if self._reset_override_active:
+                with contextlib.suppress(Exception):
+                    self.bridge.end_policy_control_override(RESET_OVERRIDE_REASON)
+                self._reset_override_active = False
             self.episode_writer.close()
             self.key_reader.close()
             super()._request_shutdown()
+
+        def destroy_node(self):
+            with contextlib.suppress(Exception):
+                self.bridge.close()
+            return super().destroy_node()
 
     return R1ProRecapRolloutClient
 
 
 def main() -> None:
-    """Run the RLinf rollout node using OpenPI's proven ROS/WebSocket contract."""
     rollout_args, remaining = _parse_rollout_args()
     if rollout_args.round_id <= 0:
         raise ValueError("--round-id must be positive")
     if not str(rollout_args.policy_id).strip():
         raise ValueError("--policy-id must be non-empty")
+    if rollout_args.reset_duration_sec <= 0:
+        raise ValueError("--reset-duration-sec must be positive")
 
     openpi_root = rollout_args.openpi_root.expanduser().resolve()
-    round_root = (
-        rollout_args.rollout_root.expanduser().resolve()
-        / f"round_{rollout_args.round_id:03d}"
-    )
+    round_root = rollout_args.rollout_root.expanduser().resolve() / f"round_{rollout_args.round_id:03d}"
     base_module = _load_openpi_client_module(openpi_root)
     args, ros_args = _parse_base_args(base_module, remaining)
     client_class = _make_rollout_client_class(base_module)
@@ -435,6 +703,10 @@ def main() -> None:
         reset_duration_sec=rollout_args.reset_duration_sec,
         round_id=rollout_args.round_id,
         policy_id=rollout_args.policy_id,
+        mode_service_wait_seconds=rollout_args.mode_service_wait_seconds,
+        allow_missing_mode_service=rollout_args.allow_missing_mode_service,
+        vr_target_max_age_sec=rollout_args.vr_target_max_age_sec,
+        vr_target_max_skew_sec=rollout_args.vr_target_max_skew_sec,
     )
     try:
         base_module.rclpy.spin(node)

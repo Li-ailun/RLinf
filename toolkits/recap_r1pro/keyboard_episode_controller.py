@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 The RLinf Authors.
-#
 # Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
 
-"""Terminal keyboard state machine for classified R1 Pro rollout episodes."""
+"""Terminal state machine for R1 Pro RECAP rollout + intervention collection."""
 
 from __future__ import annotations
 
@@ -23,59 +18,58 @@ from enum import Enum
 
 
 class EpisodePhase(str, Enum):
-    """Operator-visible lifecycle of one rollout episode."""
-
     READY = "ready"
     RUNNING = "running"
-    FINALIZING = "finalizing"
-    RESET_REQUIRED = "reset_required"
     RESETTING = "resetting"
+    AWAITING_DISPOSITION = "awaiting_disposition"
     EMERGENCY_STOP = "emergency_stop"
     STOPPED = "stopped"
 
 
-class EpisodeDecision(str, Enum):
-    """Terminal operator classification for a recorded episode."""
-
+class EpisodeOutcome(str, Enum):
     SUCCESS = "success"
     FAILURE = "failure"
+
+
+class EpisodeDisposition(str, Enum):
+    ACCEPT = "accept"
     DISCARD = "discard"
+    QUIT = "quit"
 
 
 class ControlAction(str, Enum):
-    """Action emitted to the ROS rollout loop."""
-
     START = "start"
-    FINALIZE = "finalize"
+    SET_OUTCOME = "set_outcome"
+    REQUEST_RESET = "request_reset"
+    DISPOSITION = "disposition"
     EMERGENCY_STOP = "emergency_stop"
     QUIT = "quit"
-    RESET = "reset"
 
 
 @dataclass(frozen=True)
 class ControlEvent:
-    """A debounced episode-control event."""
-
     action: ControlAction
-    decision: EpisodeDecision | None = None
+    outcome: EpisodeOutcome | None = None
+    disposition: EpisodeDisposition | None = None
 
 
 class EpisodeKeyboardController:
-    """Translate keys into legal, explicit episode state transitions."""
+    """Keep final outcome (S/F), episode end (R), and data disposition (A/D) separate."""
 
     def __init__(self) -> None:
         self.phase = EpisodePhase.READY
+        self.outcome: EpisodeOutcome | None = None
 
     def handle_key(self, key: str) -> ControlEvent | None:
-        """Consume one key and return an event only for a legal transition."""
         normalized = key.lower()
-        if key == "\x1b":
+        if key == "\x1b" and self.phase == EpisodePhase.RUNNING:
             self.phase = EpisodePhase.EMERGENCY_STOP
             return ControlEvent(ControlAction.EMERGENCY_STOP)
 
         if self.phase == EpisodePhase.READY:
             if key in {"\r", "\n", " "}:
                 self.phase = EpisodePhase.RUNNING
+                self.outcome = None
                 return ControlEvent(ControlAction.START)
             if normalized == "q":
                 self.phase = EpisodePhase.STOPPED
@@ -83,39 +77,47 @@ class EpisodeKeyboardController:
             return None
 
         if self.phase == EpisodePhase.RUNNING:
-            decisions = {
-                "s": EpisodeDecision.SUCCESS,
-                "f": EpisodeDecision.FAILURE,
-                "d": EpisodeDecision.DISCARD,
-            }
-            if normalized in decisions:
-                self.phase = EpisodePhase.FINALIZING
-                return ControlEvent(ControlAction.FINALIZE, decisions[normalized])
+            if normalized == "s":
+                self.outcome = EpisodeOutcome.SUCCESS
+                return ControlEvent(ControlAction.SET_OUTCOME, outcome=self.outcome)
+            if normalized == "f":
+                self.outcome = EpisodeOutcome.FAILURE
+                return ControlEvent(ControlAction.SET_OUTCOME, outcome=self.outcome)
+            if normalized == "r":
+                # The ROS node requires S/F for every non-emergency episode, then calls begin_reset().
+                return ControlEvent(ControlAction.REQUEST_RESET)
             return None
 
-        if (
-            self.phase
-            in {
-                EpisodePhase.RESET_REQUIRED,
-                EpisodePhase.EMERGENCY_STOP,
-            }
-            and normalized == "r"
-        ):
-            self.phase = EpisodePhase.RESETTING
-            return ControlEvent(ControlAction.RESET)
+        if self.phase == EpisodePhase.EMERGENCY_STOP:
+            if normalized == "r":
+                return ControlEvent(ControlAction.REQUEST_RESET)
+            return None
+
+        if self.phase == EpisodePhase.AWAITING_DISPOSITION:
+            disposition = {
+                "a": EpisodeDisposition.ACCEPT,
+                "d": EpisodeDisposition.DISCARD,
+                "q": EpisodeDisposition.QUIT,
+            }.get(normalized)
+            if disposition is not None:
+                return ControlEvent(ControlAction.DISPOSITION, disposition=disposition)
         return None
 
-    def complete_finalize(self) -> None:
-        """Return to READY only after the episode writer has committed data."""
-        if self.phase != EpisodePhase.FINALIZING:
-            raise RuntimeError(f"Cannot complete finalize from phase {self.phase}")
-        self.phase = EpisodePhase.RESET_REQUIRED
+    def begin_reset(self) -> None:
+        if self.phase not in {EpisodePhase.RUNNING, EpisodePhase.EMERGENCY_STOP}:
+            raise RuntimeError(f"Cannot begin reset from phase {self.phase}")
+        self.phase = EpisodePhase.RESETTING
 
     def complete_reset(self) -> None:
-        """Return to READY after the physical reset interval has elapsed."""
         if self.phase != EpisodePhase.RESETTING:
             raise RuntimeError(f"Cannot complete reset from phase {self.phase}")
-        self.phase = EpisodePhase.READY
+        self.phase = EpisodePhase.AWAITING_DISPOSITION
+
+    def complete_disposition(self, *, quit_round: bool) -> None:
+        if self.phase != EpisodePhase.AWAITING_DISPOSITION:
+            raise RuntimeError(f"Cannot complete disposition from phase {self.phase}")
+        self.outcome = None
+        self.phase = EpisodePhase.STOPPED if quit_round else EpisodePhase.READY
 
 
 class TerminalKeyReader:
@@ -129,7 +131,6 @@ class TerminalKeyReader:
         self._original_attributes = None
 
     def start(self) -> None:
-        """Put stdin into cbreak mode and start the non-blocking reader."""
         if self._thread is not None:
             return
         if not sys.stdin.isatty():
@@ -141,7 +142,6 @@ class TerminalKeyReader:
         self._thread.start()
 
     def poll(self) -> list[str]:
-        """Return all queued keys without blocking the ROS control timer."""
         keys = []
         while True:
             try:
@@ -150,17 +150,12 @@ class TerminalKeyReader:
                 return keys
 
     def close(self) -> None:
-        """Stop the reader and restore the original terminal settings."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
         if self._fd is not None and self._original_attributes is not None:
-            termios.tcsetattr(
-                self._fd,
-                termios.TCSADRAIN,
-                self._original_attributes,
-            )
+            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._original_attributes)
         self._fd = None
         self._original_attributes = None
 

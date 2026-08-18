@@ -1,0 +1,839 @@
+diff --git a/toolkits/recap_r1pro/episode_staging_writer.py b/toolkits/recap_r1pro/episode_staging_writer.py
+index 5dcb9e7..a193433 100644
+--- a/toolkits/recap_r1pro/episode_staging_writer.py
++++ b/toolkits/recap_r1pro/episode_staging_writer.py
+@@ -107,6 +107,7 @@ class EpisodeStagingWriter:
+         self._intervention_segments: list[dict[str, Any]] = []
+         self._active_intervention: dict[str, Any] | None = None
+         self._intervention_file = None
++        self._recording_paused = False
+ 
+     @property
+     def active(self) -> bool:
+@@ -124,6 +125,14 @@ class EpisodeStagingWriter:
+     def has_intervention(self) -> bool:
+         return self._has_intervention
+ 
++    @property
++    def recording_paused(self) -> bool:
++        return bool(self._recording_paused)
++
++    @property
++    def last_timeline_control_tick(self) -> int | None:
++        return self._last_timeline_control_tick
++
+     @property
+     def intervention_frame_count(self) -> int:
+         return sum(int(segment.get("frame_count", 0)) for segment in self._intervention_segments) + (
+@@ -162,6 +171,7 @@ class EpisodeStagingWriter:
+         self._intervention_segments = []
+         self._active_intervention = None
+         self._intervention_file = None
++        self._recording_paused = False
+         return episode_id
+ 
+     def append_frame(
+@@ -181,7 +191,7 @@ class EpisodeStagingWriter:
+         policy_query_id: int,
+     ) -> int:
+         """Append one POLICY frame and atomically index it in the behavior timeline."""
+-        self._require_active()
++        self._require_recording_open()
+         state = self._vector20(state20, "state20")
+         action = self._vector20(action20, "action20")
+         raw_action = self._vector20(raw_action20, "raw_action20")
+@@ -228,7 +238,7 @@ class EpisodeStagingWriter:
+         started_monotonic_ns: int | None = None,
+     ) -> int:
+         """Mark one VR takeover and create an independent intervention source segment."""
+-        self._require_active()
++        self._require_recording_open()
+         if self._active_intervention is not None:
+             if int(self._active_intervention["control_generation"]) == int(control_generation):
+                 return int(self._active_intervention["segment_index"])
+@@ -272,7 +282,7 @@ class EpisodeStagingWriter:
+         intervention_action_timestamp_ns: int,
+     ) -> int:
+         """Append one intervention frame and index it on the same behavior timeline."""
+-        self._require_active()
++        self._require_recording_open()
+         if self._active_intervention is None or self._intervention_file is None:
+             raise RuntimeError("No active intervention segment")
+         if int(control_generation) != int(self._active_intervention["control_generation"]):
+@@ -335,13 +345,71 @@ class EpisodeStagingWriter:
+         self._intervention_segments.append(segment)
+         self._active_intervention = None
+ 
++    def pause_recording(
++        self,
++        *,
++        outcome: str | None,
++        reason: str,
++        paused_at_ns: int | None = None,
++        paused_monotonic_ns: int | None = None,
++    ) -> None:
++        """Seal the episode behavior boundary without routing the attempt yet.
++
++        S/F uses this immediately.  The raw files remain open for crash recovery
++        and later A/D/Q disposition, but every behavior append API becomes
++        fail-closed so reset/post-outcome commands can never enter the episode.
++        Emergency stop may use ``outcome=None`` because it cannot be accepted.
++        """
++        self._require_active()
++        normalized_outcome = None if outcome is None else str(outcome).strip().lower()
++        if normalized_outcome not in {None, "success", "failure"}:
++            raise ValueError(f"Unsupported episode outcome: {outcome!r}")
++        if self._recording_paused:
++            existing = self._manifest.get("operator_outcome")
++            if normalized_outcome is not None and existing not in {None, normalized_outcome}:
++                raise RuntimeError(
++                    f"Episode already paused with outcome={existing!r}, cannot change to {normalized_outcome!r}"
++                )
++            return
++
++        pause_wall_ns = time.time_ns() if paused_at_ns is None else int(paused_at_ns)
++        pause_mono_ns = time.monotonic_ns() if paused_monotonic_ns is None else int(paused_monotonic_ns)
++        self.end_intervention_segment(
++            reason=str(reason),
++            finished_at_ns=pause_wall_ns,
++            finished_monotonic_ns=pause_mono_ns,
++        )
++        self._recording_paused = True
++        self._manifest.update(
++            {
++                "recording_paused": True,
++                "recording_pause_reason": str(reason),
++                "operator_outcome": normalized_outcome,
++                "recording_paused_at_ns": pause_wall_ns,
++                "recording_paused_monotonic_ns": pause_mono_ns,
++                "episode_end_control_tick_index": self._last_timeline_control_tick,
++                "timeline_frame_count_at_pause": int(self._timeline_count),
++                "policy_frame_count_at_pause": int(self._frame_count),
++                "intervention_frame_count_at_pause": int(self.intervention_frame_count),
++            }
++        )
++
+     def finalize_accept(self, *, outcome: str | None) -> Path:
+-        """Accept one attempt; S/F is required for autonomous and intervention episodes."""
++        """Accept one S/F-sealed attempt after reset and operator review."""
+         self._require_active()
++        if not self._recording_paused:
++            raise RuntimeError("Refusing to accept an episode before S/F sealed its recording boundary")
++        if self._timeline_count <= 0:
++            raise RuntimeError("Refusing to accept an episode with zero recorded behavior frames")
+         self.end_intervention_segment(reason="episode_accepted")
+         if outcome not in {"success", "failure"}:
+             raise ValueError("Accepted episodes require outcome='success' or 'failure'")
+         normalized_outcome = str(outcome)
++        recorded_outcome = self._manifest.get("operator_outcome")
++        if recorded_outcome != normalized_outcome:
++            raise RuntimeError(
++                f"Outcome changed after episode pause: recorded={recorded_outcome!r}, finalize={normalized_outcome!r}"
++            )
+         if self._has_intervention:
+             category = "correction"
+             destination_root = self.accepted_root / "correction" / normalized_outcome
+@@ -535,6 +603,11 @@ class EpisodeStagingWriter:
+         ):
+             raise RuntimeError("No active episode")
+ 
++    def _require_recording_open(self) -> None:
++        self._require_active()
++        if self._recording_paused:
++            raise RuntimeError("Episode recording is paused; behavior appends are forbidden")
++
+     def _close_files(self) -> None:
+         if self._intervention_file is not None:
+             self._sync_and_close(self._intervention_file)
+@@ -560,6 +633,7 @@ class EpisodeStagingWriter:
+         self._intervention_segments = []
+         self._active_intervention = None
+         self._intervention_file = None
++        self._recording_paused = False
+ 
+ 
+ def recover_partial_episodes(root: Path | str) -> list[Path]:
+diff --git a/toolkits/recap_r1pro/keyboard_episode_controller.py b/toolkits/recap_r1pro/keyboard_episode_controller.py
+index 2bd7041..c887b41 100644
+--- a/toolkits/recap_r1pro/keyboard_episode_controller.py
++++ b/toolkits/recap_r1pro/keyboard_episode_controller.py
+@@ -18,8 +18,11 @@ from enum import Enum
+ 
+ 
+ class EpisodePhase(str, Enum):
++    """Operator-visible lifecycle for one recorded attempt."""
++
+     READY = "ready"
+     RUNNING = "running"
++    PAUSED = "paused"
+     RESETTING = "resetting"
+     AWAITING_DISPOSITION = "awaiting_disposition"
+     EMERGENCY_STOP = "emergency_stop"
+@@ -54,7 +57,12 @@ class ControlEvent:
+ 
+ 
+ class EpisodeKeyboardController:
+-    """Keep final outcome (S/F), episode end (R), and data disposition (A/D) separate."""
++    """Enforce Enter -> S/F pause -> R reset -> A/D/Q -> Enter/Q.
++
++    S/F is the exact episode boundary: once pressed, the controller leaves
++    RUNNING immediately.  The ROS loop therefore cannot publish or record
++    another behavior tick until a new episode is explicitly started.
++    """
+ 
+     def __init__(self) -> None:
+         self.phase = EpisodePhase.READY
+@@ -62,6 +70,7 @@ class EpisodeKeyboardController:
+ 
+     def handle_key(self, key: str) -> ControlEvent | None:
+         normalized = key.lower()
++
+         if key == "\x1b" and self.phase == EpisodePhase.RUNNING:
+             self.phase = EpisodePhase.EMERGENCY_STOP
+             return ControlEvent(ControlAction.EMERGENCY_STOP)
+@@ -77,18 +86,19 @@ class EpisodeKeyboardController:
+             return None
+ 
+         if self.phase == EpisodePhase.RUNNING:
+-            if normalized == "s":
+-                self.outcome = EpisodeOutcome.SUCCESS
+-                return ControlEvent(ControlAction.SET_OUTCOME, outcome=self.outcome)
+-            if normalized == "f":
+-                self.outcome = EpisodeOutcome.FAILURE
+-                return ControlEvent(ControlAction.SET_OUTCOME, outcome=self.outcome)
+-            if normalized == "r":
+-                # The ROS node requires S/F for every non-emergency episode, then calls begin_reset().
+-                return ControlEvent(ControlAction.REQUEST_RESET)
++            outcome = {
++                "s": EpisodeOutcome.SUCCESS,
++                "f": EpisodeOutcome.FAILURE,
++            }.get(normalized)
++            if outcome is not None:
++                self.outcome = outcome
++                self.phase = EpisodePhase.PAUSED
++                return ControlEvent(ControlAction.SET_OUTCOME, outcome=outcome)
++            # R is intentionally illegal while RUNNING.  S/F must first seal
++            # the recording boundary so reset commands can never enter data.
+             return None
+ 
+-        if self.phase == EpisodePhase.EMERGENCY_STOP:
++        if self.phase in {EpisodePhase.PAUSED, EpisodePhase.EMERGENCY_STOP}:
+             if normalized == "r":
+                 return ControlEvent(ControlAction.REQUEST_RESET)
+             return None
+@@ -101,10 +111,12 @@ class EpisodeKeyboardController:
+             }.get(normalized)
+             if disposition is not None:
+                 return ControlEvent(ControlAction.DISPOSITION, disposition=disposition)
++            return None
++
+         return None
+ 
+     def begin_reset(self) -> None:
+-        if self.phase not in {EpisodePhase.RUNNING, EpisodePhase.EMERGENCY_STOP}:
++        if self.phase not in {EpisodePhase.PAUSED, EpisodePhase.EMERGENCY_STOP}:
+             raise RuntimeError(f"Cannot begin reset from phase {self.phase}")
+         self.phase = EpisodePhase.RESETTING
+ 
+diff --git a/toolkits/recap_r1pro/r1pro_recap_rollout_node.py b/toolkits/recap_r1pro/r1pro_recap_rollout_node.py
+index bed9e22..7309a93 100644
+--- a/toolkits/recap_r1pro/r1pro_recap_rollout_node.py
++++ b/toolkits/recap_r1pro/r1pro_recap_rollout_node.py
+@@ -124,7 +124,6 @@ def _make_rollout_client_class(base_module):
+             self._shutdown_started = False
+             self._last_step_record = None
+             self._last_policy_publish_succeeded = False
+-            self._last_policy_publish_monotonic_ns = None
+             self._last_policy_publish_monotonic_ns: int | None = None
+             self._control_tick_index = -1
+             self._current_control_tick_index = -1
+@@ -134,6 +133,7 @@ def _make_rollout_client_class(base_module):
+             self._last_gate_log_ns = 0
+             self._last_intervention_rejection_log_ns = 0
+             self._reset_duration_sec = max(float(reset_duration_sec), 0.1)
++            self._mode_service_wait_seconds = max(float(mode_service_wait_seconds), 0.1)
+             self._vr_target_max_age_sec = float(vr_target_max_age_sec)
+             self._vr_target_max_skew_sec = float(vr_target_max_skew_sec)
+             self._reset_thread: threading.Thread | None = None
+@@ -181,8 +181,9 @@ def _make_rollout_client_class(base_module):
+                 f"root={rollout_root}, manifest={round_manifest}"
+             )
+             self.get_logger().info(
+-                "Keys: Enter/Space=start; S/F=final outcome (required for every accepted episode); "
+-                "R=end attempt + 3s reset; after reset A=accept, D=discard, Q=discard+quit; Esc=e-stop"
++                "Keys: READY Enter/Space=start, Q=quit; RUNNING S/F=seal+pause immediately; "
++                "PAUSED R=reset; after reset A=accept, D=discard, Q=discard+quit; "
++                "after A/D use Enter/Space for next episode or Q to stop; Esc=e-stop"
+             )
+             self.get_logger().info(
+                 "VR intervention: native Mode 0; record 15 Hz observations with absolute 20D intervention_action. "
+@@ -307,28 +308,48 @@ def _make_rollout_client_class(base_module):
+                 self._enter_emergency_stop(f"intervention_recording_failure:{type(error).__name__}")
+ 
+         # ------------------------------------------------------------------
+-        # Keyboard lifecycle: S/F -> R -> A/D/Q
++        # Keyboard lifecycle: Enter -> S/F pause -> R -> A/D/Q -> Enter/Q
+         # ------------------------------------------------------------------
+         def _start_episode(self) -> bool:
+             if not self._ready():
+                 self.get_logger().error("Cannot start: cameras or R1 Pro joint feedback are not ready")
+                 return False
++
+             decision = self.bridge.gate.decide()
+-            if not decision.publish_policy_action or not self.bridge.is_mode_acknowledged(
+-                use_vr_mode=False,
+-                control_generation=decision.snapshot.generation,
+-            ):
++            generation = int(decision.snapshot.generation)
++            if decision.intervention_active:
++                if not self.bridge.is_mode_acknowledged(
++                    use_vr_mode=True,
++                    control_generation=generation,
++                ):
++                    self.get_logger().error(
++                        "Cannot start: Mode 0 is active but VR control is not acknowledged/fresh"
++                    )
++                    return False
++                initial_source = "intervention"
++            elif decision.publish_policy_action:
++                if not self.bridge.is_mode_acknowledged(
++                    use_vr_mode=False,
++                    control_generation=generation,
++                ):
++                    self.get_logger().error(
++                        "Cannot start: POLICY mode is active but policy control is not acknowledged/fresh"
++                    )
++                    return False
++                initial_source = "policy"
++            else:
+                 self.get_logger().error(
+-                    "Cannot start: R1 Pro must be in fresh acknowledged POLICY mode before Enter/Space"
++                    f"Cannot start: no fresh acknowledged controller ({decision.blocked_reason})"
+                 )
+                 return False
++
+             self._invalidate_policy_state()
+             self._emergency_active = False
+             self._control_tick_index = -1
+             self._current_control_tick_index = -1
+             self._current_tick_monotonic_ns = 0
+             self._current_tick_wall_ns = 0
+-            self._current_control_generation = int(decision.snapshot.generation)
++            self._current_control_generation = generation
+             episode_id = self.episode_writer.start(
+                 prompt=self.prompt,
+                 metadata={
+@@ -342,6 +363,9 @@ def _make_rollout_client_class(base_module):
+                     "reset_duration_sec": self._reset_duration_sec,
+                     "round_id": self._round_id,
+                     "policy_id": self._policy_id,
++                    "initial_control_source": initial_source,
++                    "initial_control_generation": generation,
++                    "episode_boundary_semantics": "S_or_F_immediately_seals_recording_before_reset",
+                     "intervention_action_semantics": "mode0_absolute_robot_facing_target20",
+                     "intervention_record_rate_hz": float(self.args.rate_hz),
+                     "temporal_stitch_rate_hz": float(self.args.rate_hz),
+@@ -350,7 +374,15 @@ def _make_rollout_client_class(base_module):
+                     "vr_target_max_skew_sec": self._vr_target_max_skew_sec,
+                 },
+             )
+-            self.get_logger().info(f"[episode] started {episode_id}")
++            if initial_source == "intervention":
++                self.episode_writer.start_intervention_segment(
++                    control_generation=generation,
++                    started_at_ns=time.time_ns(),
++                    started_monotonic_ns=time.monotonic_ns(),
++                )
++            self.get_logger().info(
++                f"[episode] started {episode_id}; initial_source={initial_source}, generation={generation}"
++            )
+             return True
+ 
+         def _handle_control_event(self, event) -> None:
+@@ -360,7 +392,7 @@ def _make_rollout_client_class(base_module):
+                 return
+ 
+             if event.action == ControlAction.SET_OUTCOME:
+-                self.get_logger().info(f"[episode] outcome marked: {event.outcome.value.upper()}")
++                self._pause_episode_with_outcome(event.outcome.value)
+                 return
+ 
+             if event.action == ControlAction.REQUEST_RESET:
+@@ -378,29 +410,64 @@ def _make_rollout_client_class(base_module):
+             if event.action == ControlAction.QUIT:
+                 self._request_shutdown()
+ 
++        def _pause_episode_with_outcome(self, outcome: str) -> None:
++            """Make S/F the exact end of the recorded behavior episode."""
++            if not self.episode_writer.active:
++                self.get_logger().error("[episode] cannot pause: no active episode")
++                self.episode_controller.phase = EpisodePhase.EMERGENCY_STOP
++                return
++            pause_wall_ns = time.time_ns()
++            pause_mono_ns = time.monotonic_ns()
++            try:
++                self.episode_writer.pause_recording(
++                    outcome=outcome,
++                    reason=f"operator_{outcome}",
++                    paused_at_ns=pause_wall_ns,
++                    paused_monotonic_ns=pause_mono_ns,
++                )
++            except Exception as error:
++                self.get_logger().error(f"[episode] failed to seal S/F boundary: {error}")
++                self._enter_emergency_stop(f"episode_pause_failure:{type(error).__name__}")
++                return
++
++            # No hold command is published here.  In POLICY mode this stops all
++            # further policy output; in Mode 0 the VR operator remains physically
++            # in control, but recording is sealed and no more data enters episode.
++            self._invalidate_policy_state()
++            decision = self.bridge.gate.decide(now_ns=pause_mono_ns)
++            source = "intervention" if decision.intervention_active else "policy" if decision.publish_policy_action else "blocked"
++            self.get_logger().info(
++                f"[episode] {outcome.upper()} -> PAUSED immediately; recording sealed after "
++                f"control_tick={self.episode_writer.last_timeline_control_tick}, source={source}. "
++                "No further episode frames or policy actions will be produced. Press R to reset."
++            )
++
+         def _request_episode_reset(self) -> None:
+             if not self.episode_writer.active:
+                 self.get_logger().warning("[RESET] no active episode")
+                 return
+-            if (
+-                self.episode_controller.phase == EpisodePhase.RUNNING
+-                and self.episode_controller.outcome is None
+-            ):
++            if self.episode_controller.phase == EpisodePhase.PAUSED:
++                if self.episode_controller.outcome is None or not self.episode_writer.recording_paused:
++                    self.get_logger().warning("[RESET] R ignored: S/F must first seal the episode")
++                    return
++            elif self.episode_controller.phase != EpisodePhase.EMERGENCY_STOP:
+                 self.get_logger().warning(
+-                    "[RESET] every episode requires S or F before R, including correction episodes"
++                    f"[RESET] R ignored from phase={self.episode_controller.phase.value}; press S/F first"
+                 )
+                 return
++
+             result = self.bridge.begin_policy_control_override(
+                 RESET_OVERRIDE_REASON,
++                allow_from_intervention=True,
+                 now_ns=time.monotonic_ns(),
+             )
+             if not result.published:
+                 self.get_logger().warning(
+-                    f"[RESET] R ignored: reset requires fresh acknowledged POLICY control; {result.blocked_reason}"
++                    f"[RESET] R ignored: unable to arm reset control override; {result.blocked_reason}"
+                 )
+                 return
++
+             self._reset_override_active = True
+-            self.episode_writer.end_intervention_segment(reason="episode_reset_started")
+             self._invalidate_policy_state()
+             self.episode_controller.begin_reset()
+             self._reset_done.clear()
+@@ -412,14 +479,29 @@ def _make_rollout_client_class(base_module):
+             )
+             self._reset_thread.start()
+             self.get_logger().info(
+-                f"[RESET] started: both arms + both grippers, {RESET_RATE_HZ:g} Hz for {self._reset_duration_sec:.1f}s"
++                "[RESET] requested. Waiting for exclusive reset-control ACK if needed; "
++                f"then publish both arms + both grippers at {RESET_RATE_HZ:g} Hz for "
++                f"{self._reset_duration_sec:.1f}s."
+             )
+ 
+         def _run_reset_worker(self) -> None:
+             period = 1.0 / RESET_RATE_HZ
+             limit = max(1, int(np.ceil(self._reset_duration_sec * RESET_RATE_HZ)))
+-            next_tick = time.monotonic()
+             try:
++                acquire_deadline = time.monotonic() + self._mode_service_wait_seconds
++                while not self.bridge.is_control_override_ready(
++                    RESET_OVERRIDE_REASON,
++                    now_ns=time.monotonic_ns(),
++                ):
++                    if self._shutdown_started:
++                        self._reset_error = "collector_shutdown"
++                        return
++                    if time.monotonic() >= acquire_deadline:
++                        self._reset_error = "reset_control_override_ack_timeout"
++                        return
++                    time.sleep(0.01)
++
++                next_tick = time.monotonic()
+                 for _ in range(limit):
+                     if self._shutdown_started:
+                         self._reset_error = "collector_shutdown"
+@@ -456,7 +538,8 @@ def _make_rollout_client_class(base_module):
+                 return
+             self.episode_controller.complete_reset()
+             self.get_logger().info(
+-                "[RESET] completed. Policy remains blocked. Press A accept, D discard, or Q discard+quit."
++                "[RESET] completed. Recording remains sealed and control remains blocked. "
++                "Press A accept, D discard, or Q discard+quit."
+             )
+ 
+         def _finalize_disposition(self, disposition: EpisodeDisposition) -> None:
+@@ -497,10 +580,21 @@ def _make_rollout_client_class(base_module):
+             if quit_round:
+                 self._request_shutdown()
+             else:
+-                self.get_logger().info("[episode] READY; press Enter/Space for the next attempt")
++                self.get_logger().info(
++                    "[episode] disposition complete -> READY; press Enter/Space to start the next episode, or Q to stop"
++                )
+ 
+         def _enter_emergency_stop(self, reason: str) -> None:
+             self._emergency_active = True
++            self.episode_controller.phase = EpisodePhase.EMERGENCY_STOP
++            if self.episode_writer.active and not self.episode_writer.recording_paused:
++                with contextlib.suppress(Exception):
++                    self.episode_writer.pause_recording(
++                        outcome=None,
++                        reason=reason,
++                        paused_at_ns=time.time_ns(),
++                        paused_monotonic_ns=time.monotonic_ns(),
++                    )
+             self._invalidate_policy_state()
+             if self.execute and self._ready():
+                 with contextlib.suppress(Exception):
+diff --git a/toolkits/recap_r1pro/recap_vr_bridge.py b/toolkits/recap_r1pro/recap_vr_bridge.py
+index eb41ebb..1e59b12 100644
+--- a/toolkits/recap_r1pro/recap_vr_bridge.py
++++ b/toolkits/recap_r1pro/recap_vr_bridge.py
+@@ -156,28 +156,47 @@ class R1ProRecapVRBridge:
+         self._subscribe_gripper(self.config.target_gripper_left_topic, "left_gripper")
+         self._subscribe_joint(self.config.target_torso_topic, "torso", 4)
+ 
++    def _desired_service_target(self, snapshot: Any) -> bool | None:
++        """Return the hardware control target for the current collector state.
++
++        During an explicit reset override, policy/reset control wins even if the
++        headset still reports Mode 0.  Outside that narrow window, the native VR
++        control mode remains authoritative.
++        """
++        if self._policy_override_reason is not None:
++            return False
++        if snapshot.mode is None:
++            return None
++        return snapshot.mode.value == 0
++
+     def _vr_pose_callback(self, message: Any) -> None:
+         timestamp_ns = time.monotonic_ns()
+         reported_mode = int(message.control_mode)
+         effective_mode = 2 if reported_mode == R1PRO_WAIST_MODE else reported_mode
+-        try:
+-            transition = self.state_machine.update_signal(control_mode=effective_mode, timestamp_ns=timestamp_ns)
+-        except ValueError as exc:
+-            self.node.get_logger().error(str(exc))
+-            return
+-        snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
+-        if transition.changed:
+-            # Never reuse target messages from the previous controller generation.
+-            self.action_assembler.clear_targets()
+-            if self._transition_callback is not None:
+-                try:
+-                    self._transition_callback(transition, snapshot.generation)
+-                except Exception as exc:
+-                    self.node.get_logger().error(f"R1 Pro transition callback failed: {exc!r}")
+-        self._ensure_mode_service_target(
+-            use_vr_mode=transition.current.value == 0,
+-            control_generation=snapshot.generation,
+-        )
++        with self._control_override_lock:
++            try:
++                transition = self.state_machine.update_signal(
++                    control_mode=effective_mode,
++                    timestamp_ns=timestamp_ns,
++                )
++            except ValueError as exc:
++                self.node.get_logger().error(str(exc))
++                return
++            snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
++            if transition.changed:
++                # Never reuse target messages from the previous controller generation.
++                self.action_assembler.clear_targets()
++                if self._transition_callback is not None:
++                    try:
++                        self._transition_callback(transition, snapshot.generation)
++                    except Exception as exc:
++                        self.node.get_logger().error(f"R1 Pro transition callback failed: {exc!r}")
++            desired = self._desired_service_target(snapshot)
++            if desired is not None:
++                self._ensure_mode_service_target(
++                    use_vr_mode=desired,
++                    control_generation=snapshot.generation,
++                )
+ 
+     def _ensure_mode_service_target(self, *, use_vr_mode: bool, control_generation: int) -> None:
+         if self._ack_target == use_vr_mode and self._ack_generation == control_generation:
+@@ -197,46 +216,50 @@ class R1ProRecapVRBridge:
+         future.add_done_callback(self._mode_service_done)
+ 
+     def _mode_service_done(self, future: Any) -> None:
+-        target = self._pending_service_target
+-        generation = self._pending_service_generation
+-        self._pending_service_future = None
+-        self._pending_service_target = None
+-        self._pending_service_generation = None
+         timestamp_ns = time.monotonic_ns()
+-        try:
+-            response = future.result()
+-            success = bool(response is not None and getattr(response, "success", False))
+-            message = "" if response is None else str(getattr(response, "message", ""))
+-        except Exception as exc:
+-            success = False
+-            message = repr(exc)
+-            self.node.get_logger().error(f"VR mode switch service failed: {exc!r}")
+-
+-        if success:
+-            self._ack_target = target
+-            self._ack_generation = generation
+-            self._ack_timestamp_ns = timestamp_ns
+-            self.node.get_logger().info(f"VR mode switch acknowledged: use_vr_mode={target}")
+-        else:
+-            self.node.get_logger().error(
+-                f"VR mode switch rejected: use_vr_mode={target}, message={message!r}"
+-            )
++        with self._control_override_lock:
++            target = self._pending_service_target
++            generation = self._pending_service_generation
++            self._pending_service_future = None
++            self._pending_service_target = None
++            self._pending_service_generation = None
++            try:
++                response = future.result()
++                success = bool(response is not None and getattr(response, "success", False))
++                message = "" if response is None else str(getattr(response, "message", ""))
++            except Exception as exc:
++                success = False
++                message = repr(exc)
++                self.node.get_logger().error(f"VR mode switch service failed: {exc!r}")
++
++            if success:
++                self._ack_target = target
++                self._ack_generation = generation
++                self._ack_timestamp_ns = timestamp_ns
++                self.node.get_logger().info(f"VR mode switch acknowledged: use_vr_mode={target}")
++            else:
++                self.node.get_logger().error(
++                    f"VR mode switch rejected: use_vr_mode={target}, message={message!r}"
++                )
+ 
+-        if self._mode_ack_callback is not None and target is not None and generation is not None:
+-            self._mode_ack_callback(
+-                ModeServiceAcknowledgement(
+-                    use_vr_mode=target,
+-                    accepted=success,
+-                    control_generation=generation,
+-                    message=message,
+-                    timestamp_ns=timestamp_ns,
++            if self._mode_ack_callback is not None and target is not None and generation is not None:
++                self._mode_ack_callback(
++                    ModeServiceAcknowledgement(
++                        use_vr_mode=target,
++                        accepted=success,
++                        control_generation=generation,
++                        message=message,
++                        timestamp_ns=timestamp_ns,
++                    )
+                 )
+-            )
+ 
+-        snapshot = self.state_machine.snapshot()
+-        desired = None if snapshot.mode is None else snapshot.mode.value == 0
+-        if desired is not None and (success or desired != target):
+-            self._ensure_mode_service_target(use_vr_mode=desired, control_generation=snapshot.generation)
++            snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
++            desired = self._desired_service_target(snapshot)
++            if desired is not None and (success or desired != target):
++                self._ensure_mode_service_target(
++                    use_vr_mode=desired,
++                    control_generation=snapshot.generation,
++                )
+ 
+     def is_mode_acknowledged(self, *, use_vr_mode: bool, control_generation: int) -> bool:
+         with self._control_override_lock:
+@@ -247,19 +270,23 @@ class R1ProRecapVRBridge:
+             )
+ 
+     def capture_intervention_action(self, *, now_ns: int | None = None) -> ActionCapture:
+-        decision = self.gate.decide(now_ns=now_ns)
+-        if not decision.intervention_active:
+-            return ActionCapture.invalid("vr_intervention_inactive", source="vr_target20")
+-        if self.config.require_switch_service and not self.is_mode_acknowledged(
+-            use_vr_mode=True, control_generation=decision.snapshot.generation
+-        ):
+-            return ActionCapture.invalid("vr_mode_not_acknowledged", source="vr_target20")
+-        capture = self.action_assembler.capture_target(
+-            now_ns=now_ns,
+-            max_age_seconds=self.config.target_max_age_seconds,
+-            max_skew_seconds=self.config.target_max_skew_seconds,
+-        )
+-        return dataclasses.replace(capture, control_generation=decision.snapshot.generation)
++        with self._control_override_lock:
++            decision = self.gate.decide(now_ns=now_ns)
++            if self._policy_override_reason is not None:
++                return ActionCapture.invalid("control_override_active", source="vr_target20")
++            if not decision.intervention_active:
++                return ActionCapture.invalid("vr_intervention_inactive", source="vr_target20")
++            if self.config.require_switch_service and not self.is_mode_acknowledged(
++                use_vr_mode=True,
++                control_generation=decision.snapshot.generation,
++            ):
++                return ActionCapture.invalid("vr_mode_not_acknowledged", source="vr_target20")
++            capture = self.action_assembler.capture_target(
++                now_ns=now_ns,
++                max_age_seconds=self.config.target_max_age_seconds,
++                max_skew_seconds=self.config.target_max_skew_seconds,
++            )
++            return dataclasses.replace(capture, control_generation=decision.snapshot.generation)
+ 
+     def publish_policy_action_if_allowed(
+         self,
+@@ -281,30 +308,76 @@ class R1ProRecapVRBridge:
+                     decision.snapshot,
+                 )
+             if self._policy_override_reason is not None:
+-                return PolicyPublishResult(False, f"policy_control_overridden:{self._policy_override_reason}", decision.snapshot)
++                return PolicyPublishResult(
++                    False,
++                    f"policy_control_overridden:{self._policy_override_reason}",
++                    decision.snapshot,
++                )
+             if self.config.require_switch_service and not self.is_mode_acknowledged(
+-                use_vr_mode=False, control_generation=decision.snapshot.generation
++                use_vr_mode=False,
++                control_generation=decision.snapshot.generation,
+             ):
+                 return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
+             return self.gate.publish_policy_action_if_allowed(action, publisher, now_ns=now_ns)
+ 
+-    def begin_policy_control_override(self, reason: str, *, now_ns: int | None = None) -> PolicyPublishResult:
++    def begin_policy_control_override(
++        self,
++        reason: str,
++        *,
++        allow_from_intervention: bool = False,
++        now_ns: int | None = None,
++    ) -> PolicyPublishResult:
++        """Arm an explicit control override used only for post-episode reset.
++
++        If S/F was pressed while Mode 0 is active, the operator remains in VR
++        control while the episode is paused.  Pressing R calls this method with
++        ``allow_from_intervention=True``; the bridge then forces
++        ``/switch_control_mode_vr`` to policy/reset control and waits for an ACK
++        before any reset target is published.
++        """
+         reason = str(reason).strip()
+         if not reason:
+             raise ValueError("Policy control override reason must be non-empty")
+         with self._control_override_lock:
+             decision = self.gate.decide(now_ns=now_ns)
+-            if not decision.publish_policy_action:
+-                return PolicyPublishResult(False, decision.blocked_reason, decision.snapshot)
+-            if self.config.require_switch_service and not self.is_mode_acknowledged(
+-                use_vr_mode=False, control_generation=decision.snapshot.generation
+-            ):
+-                return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
++            if not decision.snapshot.signal_fresh:
++                return PolicyPublishResult(False, "vr_signal_missing_or_stale", decision.snapshot)
+             if self._policy_override_reason is not None:
+                 return PolicyPublishResult(False, "policy_control_override_already_active", decision.snapshot)
++            if decision.intervention_active and not allow_from_intervention:
++                return PolicyPublishResult(False, "vr_intervention_active", decision.snapshot)
++            if decision.intervention_active and not self.config.require_switch_service:
++                return PolicyPublishResult(
++                    False,
++                    "override_from_intervention_requires_mode_service",
++                    decision.snapshot,
++                )
++            if not decision.intervention_active and not decision.publish_policy_action:
++                return PolicyPublishResult(False, decision.blocked_reason, decision.snapshot)
++
+             self._policy_override_reason = reason
++            if self.config.require_switch_service:
++                self._ensure_mode_service_target(
++                    use_vr_mode=False,
++                    control_generation=decision.snapshot.generation,
++                )
+             return PolicyPublishResult(True, None, decision.snapshot)
+ 
++    def is_control_override_ready(self, reason: str, *, now_ns: int | None = None) -> bool:
++        """Return True only when reset commands have exclusive hardware control."""
++        with self._control_override_lock:
++            decision = self.gate.decide(now_ns=now_ns)
++            if self._policy_override_reason != str(reason):
++                return False
++            if not decision.snapshot.signal_fresh:
++                return False
++            if self.config.require_switch_service:
++                return self.is_mode_acknowledged(
++                    use_vr_mode=False,
++                    control_generation=decision.snapshot.generation,
++                )
++            return bool(decision.publish_policy_action)
++
+     def publish_control_override_if_allowed(
+         self,
+         callback: Callable[[], None],
+@@ -312,37 +385,39 @@ class R1ProRecapVRBridge:
+         reason: str,
+         now_ns: int | None = None,
+     ) -> PolicyPublishResult:
++        """Publish a reset target only while the explicit override is valid."""
+         with self._control_override_lock:
+             decision = self.gate.decide(now_ns=now_ns)
+             if self._policy_override_reason != reason:
+                 return PolicyPublishResult(False, "policy_control_override_not_active", decision.snapshot)
+-            if self.config.require_switch_service and not self.is_mode_acknowledged(
+-                use_vr_mode=False, control_generation=decision.snapshot.generation
+-            ):
+-                return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
+-            published = False
+-
+-            def guarded() -> None:
+-                nonlocal published
+-                callback()
+-                published = True
+-
+-            snapshot = self.state_machine.run_if_policy_control(guarded, now_ns=now_ns)
+-            if published:
+-                return PolicyPublishResult(True, None, snapshot)
+-            if not snapshot.signal_fresh:
+-                reason_blocked = "vr_signal_missing_or_stale"
+-            elif snapshot.intervention_active:
+-                reason_blocked = "vr_intervention_active"
+-            else:
+-                reason_blocked = "unknown_control_mode"
+-            return PolicyPublishResult(False, reason_blocked, snapshot)
++            if not decision.snapshot.signal_fresh:
++                return PolicyPublishResult(False, "vr_signal_missing_or_stale", decision.snapshot)
++            if self.config.require_switch_service:
++                if not self.is_mode_acknowledged(
++                    use_vr_mode=False,
++                    control_generation=decision.snapshot.generation,
++                ):
++                    return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
++            elif not decision.publish_policy_action:
++                return PolicyPublishResult(False, decision.blocked_reason, decision.snapshot)
++
++            # _vr_pose_callback uses the same RLock, so controller generation
++            # cannot change while the reset callback publishes one target set.
++            callback()
++            return PolicyPublishResult(True, None, decision.snapshot)
+ 
+     def end_policy_control_override(self, reason: str) -> bool:
+         with self._control_override_lock:
+             if self._policy_override_reason != reason:
+                 return False
+             self._policy_override_reason = None
++            snapshot = self.state_machine.snapshot()
++            desired = self._desired_service_target(snapshot)
++            if desired is not None:
++                self._ensure_mode_service_target(
++                    use_vr_mode=desired,
++                    control_generation=snapshot.generation,
++                )
+             return True
+ 
+     def close(self) -> None:

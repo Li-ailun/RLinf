@@ -2,7 +2,9 @@
 #
 # Required environment variables:
 #   RLINF_R1PRO_MODEL_PATH: converted PyTorch pi0.5 checkpoint
-#   RLINF_R1PRO_DATASET_PATH: mixed success/failure LeRobot dataset
+#   RLINF_R1PRO_DATASET_PATH: complete 15 Hz R1 Pro RECAP dataset containing
+#       autonomous success/failure and correction success/failure episodes.
+#       Correction episodes remain whole POLICY/intervention/POLICY trajectories.
 #   RLINF_R1PRO_ADVANTAGE_TAG: suffix of meta/advantages_<tag>.parquet
 #
 # Usage:
@@ -41,6 +43,8 @@ runner:
 
 data:
   num_workers: 8
+  # advantages_<tag>.parquet must be intervention-aware: intervention_flag=True
+  # frames are forced positive while advantage_continuous remains untouched.
   advantage_tag: ${oc.env:RLINF_R1PRO_ADVANTAGE_TAG}
   balance_dataset_weights: true
   seed: 42

@@ -18,8 +18,11 @@ from enum import Enum
 
 
 class EpisodePhase(str, Enum):
+    """Operator-visible lifecycle for one recorded attempt."""
+
     READY = "ready"
     RUNNING = "running"
+    PAUSED = "paused"
     RESETTING = "resetting"
     AWAITING_DISPOSITION = "awaiting_disposition"
     EMERGENCY_STOP = "emergency_stop"
@@ -54,7 +57,12 @@ class ControlEvent:
 
 
 class EpisodeKeyboardController:
-    """Keep final outcome (S/F), episode end (R), and data disposition (A/D) separate."""
+    """Enforce Enter -> S/F pause -> R reset -> A/D/Q -> Enter/Q.
+
+    S/F is the exact episode boundary: once pressed, the controller leaves
+    RUNNING immediately.  The ROS loop therefore cannot publish or record
+    another behavior tick until a new episode is explicitly started.
+    """
 
     def __init__(self) -> None:
         self.phase = EpisodePhase.READY
@@ -62,6 +70,7 @@ class EpisodeKeyboardController:
 
     def handle_key(self, key: str) -> ControlEvent | None:
         normalized = key.lower()
+
         if key == "\x1b" and self.phase == EpisodePhase.RUNNING:
             self.phase = EpisodePhase.EMERGENCY_STOP
             return ControlEvent(ControlAction.EMERGENCY_STOP)
@@ -77,18 +86,19 @@ class EpisodeKeyboardController:
             return None
 
         if self.phase == EpisodePhase.RUNNING:
-            if normalized == "s":
-                self.outcome = EpisodeOutcome.SUCCESS
-                return ControlEvent(ControlAction.SET_OUTCOME, outcome=self.outcome)
-            if normalized == "f":
-                self.outcome = EpisodeOutcome.FAILURE
-                return ControlEvent(ControlAction.SET_OUTCOME, outcome=self.outcome)
-            if normalized == "r":
-                # The ROS node requires S/F for every non-emergency episode, then calls begin_reset().
-                return ControlEvent(ControlAction.REQUEST_RESET)
+            outcome = {
+                "s": EpisodeOutcome.SUCCESS,
+                "f": EpisodeOutcome.FAILURE,
+            }.get(normalized)
+            if outcome is not None:
+                self.outcome = outcome
+                self.phase = EpisodePhase.PAUSED
+                return ControlEvent(ControlAction.SET_OUTCOME, outcome=outcome)
+            # R is intentionally illegal while RUNNING.  S/F must first seal
+            # the recording boundary so reset commands can never enter data.
             return None
 
-        if self.phase == EpisodePhase.EMERGENCY_STOP:
+        if self.phase in {EpisodePhase.PAUSED, EpisodePhase.EMERGENCY_STOP}:
             if normalized == "r":
                 return ControlEvent(ControlAction.REQUEST_RESET)
             return None
@@ -101,10 +111,12 @@ class EpisodeKeyboardController:
             }.get(normalized)
             if disposition is not None:
                 return ControlEvent(ControlAction.DISPOSITION, disposition=disposition)
+            return None
+
         return None
 
     def begin_reset(self) -> None:
-        if self.phase not in {EpisodePhase.RUNNING, EpisodePhase.EMERGENCY_STOP}:
+        if self.phase not in {EpisodePhase.PAUSED, EpisodePhase.EMERGENCY_STOP}:
             raise RuntimeError(f"Cannot begin reset from phase {self.phase}")
         self.phase = EpisodePhase.RESETTING
 

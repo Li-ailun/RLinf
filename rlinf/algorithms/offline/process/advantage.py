@@ -66,4 +66,23 @@ def apply_boolean_label(continuous, threshold: float, *, inclusive: bool = True)
     return continuous > threshold
 
 
-__all__ = ["quantile_threshold", "apply_boolean_label"]
+def apply_forced_positive_override(base_labels, forced_positive_mask):
+    """OR a trusted forced-positive mask into an existing boolean label array.
+
+    This intentionally changes only the boolean improvement indicator; callers
+    must retain the original continuous advantage for diagnostics and relabeling.
+    """
+    base = np.asarray(base_labels, dtype=bool)
+    forced = np.asarray(forced_positive_mask, dtype=bool)
+    if base.shape != forced.shape:
+        raise ValueError(
+            f"base_labels and forced_positive_mask shape mismatch: {base.shape} vs {forced.shape}"
+        )
+    return np.logical_or(base, forced)
+
+
+__all__ = [
+    "quantile_threshold",
+    "apply_boolean_label",
+    "apply_forced_positive_override",
+]

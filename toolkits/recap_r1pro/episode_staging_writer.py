@@ -107,6 +107,7 @@ class EpisodeStagingWriter:
         self._intervention_segments: list[dict[str, Any]] = []
         self._active_intervention: dict[str, Any] | None = None
         self._intervention_file = None
+        self._recording_paused = False
 
     @property
     def active(self) -> bool:
@@ -123,6 +124,14 @@ class EpisodeStagingWriter:
     @property
     def has_intervention(self) -> bool:
         return self._has_intervention
+
+    @property
+    def recording_paused(self) -> bool:
+        return bool(self._recording_paused)
+
+    @property
+    def last_timeline_control_tick(self) -> int | None:
+        return self._last_timeline_control_tick
 
     @property
     def intervention_frame_count(self) -> int:
@@ -162,6 +171,7 @@ class EpisodeStagingWriter:
         self._intervention_segments = []
         self._active_intervention = None
         self._intervention_file = None
+        self._recording_paused = False
         return episode_id
 
     def append_frame(
@@ -181,7 +191,7 @@ class EpisodeStagingWriter:
         policy_query_id: int,
     ) -> int:
         """Append one POLICY frame and atomically index it in the behavior timeline."""
-        self._require_active()
+        self._require_recording_open()
         state = self._vector20(state20, "state20")
         action = self._vector20(action20, "action20")
         raw_action = self._vector20(raw_action20, "raw_action20")
@@ -228,7 +238,7 @@ class EpisodeStagingWriter:
         started_monotonic_ns: int | None = None,
     ) -> int:
         """Mark one VR takeover and create an independent intervention source segment."""
-        self._require_active()
+        self._require_recording_open()
         if self._active_intervention is not None:
             if int(self._active_intervention["control_generation"]) == int(control_generation):
                 return int(self._active_intervention["segment_index"])
@@ -272,7 +282,7 @@ class EpisodeStagingWriter:
         intervention_action_timestamp_ns: int,
     ) -> int:
         """Append one intervention frame and index it on the same behavior timeline."""
-        self._require_active()
+        self._require_recording_open()
         if self._active_intervention is None or self._intervention_file is None:
             raise RuntimeError("No active intervention segment")
         if int(control_generation) != int(self._active_intervention["control_generation"]):
@@ -335,13 +345,71 @@ class EpisodeStagingWriter:
         self._intervention_segments.append(segment)
         self._active_intervention = None
 
-    def finalize_accept(self, *, outcome: str | None) -> Path:
-        """Accept one attempt; S/F is required for autonomous and intervention episodes."""
+    def pause_recording(
+        self,
+        *,
+        outcome: str | None,
+        reason: str,
+        paused_at_ns: int | None = None,
+        paused_monotonic_ns: int | None = None,
+    ) -> None:
+        """Seal the episode behavior boundary without routing the attempt yet.
+
+        S/F uses this immediately.  The raw files remain open for crash recovery
+        and later A/D/Q disposition, but every behavior append API becomes
+        fail-closed so reset/post-outcome commands can never enter the episode.
+        Emergency stop may use ``outcome=None`` because it cannot be accepted.
+        """
         self._require_active()
+        normalized_outcome = None if outcome is None else str(outcome).strip().lower()
+        if normalized_outcome not in {None, "success", "failure"}:
+            raise ValueError(f"Unsupported episode outcome: {outcome!r}")
+        if self._recording_paused:
+            existing = self._manifest.get("operator_outcome")
+            if normalized_outcome is not None and existing not in {None, normalized_outcome}:
+                raise RuntimeError(
+                    f"Episode already paused with outcome={existing!r}, cannot change to {normalized_outcome!r}"
+                )
+            return
+
+        pause_wall_ns = time.time_ns() if paused_at_ns is None else int(paused_at_ns)
+        pause_mono_ns = time.monotonic_ns() if paused_monotonic_ns is None else int(paused_monotonic_ns)
+        self.end_intervention_segment(
+            reason=str(reason),
+            finished_at_ns=pause_wall_ns,
+            finished_monotonic_ns=pause_mono_ns,
+        )
+        self._recording_paused = True
+        self._manifest.update(
+            {
+                "recording_paused": True,
+                "recording_pause_reason": str(reason),
+                "operator_outcome": normalized_outcome,
+                "recording_paused_at_ns": pause_wall_ns,
+                "recording_paused_monotonic_ns": pause_mono_ns,
+                "episode_end_control_tick_index": self._last_timeline_control_tick,
+                "timeline_frame_count_at_pause": int(self._timeline_count),
+                "policy_frame_count_at_pause": int(self._frame_count),
+                "intervention_frame_count_at_pause": int(self.intervention_frame_count),
+            }
+        )
+
+    def finalize_accept(self, *, outcome: str | None) -> Path:
+        """Accept one S/F-sealed attempt after reset and operator review."""
+        self._require_active()
+        if not self._recording_paused:
+            raise RuntimeError("Refusing to accept an episode before S/F sealed its recording boundary")
+        if self._timeline_count <= 0:
+            raise RuntimeError("Refusing to accept an episode with zero recorded behavior frames")
         self.end_intervention_segment(reason="episode_accepted")
         if outcome not in {"success", "failure"}:
             raise ValueError("Accepted episodes require outcome='success' or 'failure'")
         normalized_outcome = str(outcome)
+        recorded_outcome = self._manifest.get("operator_outcome")
+        if recorded_outcome != normalized_outcome:
+            raise RuntimeError(
+                f"Outcome changed after episode pause: recorded={recorded_outcome!r}, finalize={normalized_outcome!r}"
+            )
         if self._has_intervention:
             category = "correction"
             destination_root = self.accepted_root / "correction" / normalized_outcome
@@ -535,6 +603,11 @@ class EpisodeStagingWriter:
         ):
             raise RuntimeError("No active episode")
 
+    def _require_recording_open(self) -> None:
+        self._require_active()
+        if self._recording_paused:
+            raise RuntimeError("Episode recording is paused; behavior appends are forbidden")
+
     def _close_files(self) -> None:
         if self._intervention_file is not None:
             self._sync_and_close(self._intervention_file)
@@ -560,6 +633,7 @@ class EpisodeStagingWriter:
         self._intervention_segments = []
         self._active_intervention = None
         self._intervention_file = None
+        self._recording_paused = False
 
 
 def recover_partial_episodes(root: Path | str) -> list[Path]:

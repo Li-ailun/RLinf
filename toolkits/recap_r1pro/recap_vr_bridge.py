@@ -156,28 +156,47 @@ class R1ProRecapVRBridge:
         self._subscribe_gripper(self.config.target_gripper_left_topic, "left_gripper")
         self._subscribe_joint(self.config.target_torso_topic, "torso", 4)
 
+    def _desired_service_target(self, snapshot: Any) -> bool | None:
+        """Return the hardware control target for the current collector state.
+
+        During an explicit reset override, policy/reset control wins even if the
+        headset still reports Mode 0.  Outside that narrow window, the native VR
+        control mode remains authoritative.
+        """
+        if self._policy_override_reason is not None:
+            return False
+        if snapshot.mode is None:
+            return None
+        return snapshot.mode.value == 0
+
     def _vr_pose_callback(self, message: Any) -> None:
         timestamp_ns = time.monotonic_ns()
         reported_mode = int(message.control_mode)
         effective_mode = 2 if reported_mode == R1PRO_WAIST_MODE else reported_mode
-        try:
-            transition = self.state_machine.update_signal(control_mode=effective_mode, timestamp_ns=timestamp_ns)
-        except ValueError as exc:
-            self.node.get_logger().error(str(exc))
-            return
-        snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
-        if transition.changed:
-            # Never reuse target messages from the previous controller generation.
-            self.action_assembler.clear_targets()
-            if self._transition_callback is not None:
-                try:
-                    self._transition_callback(transition, snapshot.generation)
-                except Exception as exc:
-                    self.node.get_logger().error(f"R1 Pro transition callback failed: {exc!r}")
-        self._ensure_mode_service_target(
-            use_vr_mode=transition.current.value == 0,
-            control_generation=snapshot.generation,
-        )
+        with self._control_override_lock:
+            try:
+                transition = self.state_machine.update_signal(
+                    control_mode=effective_mode,
+                    timestamp_ns=timestamp_ns,
+                )
+            except ValueError as exc:
+                self.node.get_logger().error(str(exc))
+                return
+            snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
+            if transition.changed:
+                # Never reuse target messages from the previous controller generation.
+                self.action_assembler.clear_targets()
+                if self._transition_callback is not None:
+                    try:
+                        self._transition_callback(transition, snapshot.generation)
+                    except Exception as exc:
+                        self.node.get_logger().error(f"R1 Pro transition callback failed: {exc!r}")
+            desired = self._desired_service_target(snapshot)
+            if desired is not None:
+                self._ensure_mode_service_target(
+                    use_vr_mode=desired,
+                    control_generation=snapshot.generation,
+                )
 
     def _ensure_mode_service_target(self, *, use_vr_mode: bool, control_generation: int) -> None:
         if self._ack_target == use_vr_mode and self._ack_generation == control_generation:
@@ -197,46 +216,50 @@ class R1ProRecapVRBridge:
         future.add_done_callback(self._mode_service_done)
 
     def _mode_service_done(self, future: Any) -> None:
-        target = self._pending_service_target
-        generation = self._pending_service_generation
-        self._pending_service_future = None
-        self._pending_service_target = None
-        self._pending_service_generation = None
         timestamp_ns = time.monotonic_ns()
-        try:
-            response = future.result()
-            success = bool(response is not None and getattr(response, "success", False))
-            message = "" if response is None else str(getattr(response, "message", ""))
-        except Exception as exc:
-            success = False
-            message = repr(exc)
-            self.node.get_logger().error(f"VR mode switch service failed: {exc!r}")
+        with self._control_override_lock:
+            target = self._pending_service_target
+            generation = self._pending_service_generation
+            self._pending_service_future = None
+            self._pending_service_target = None
+            self._pending_service_generation = None
+            try:
+                response = future.result()
+                success = bool(response is not None and getattr(response, "success", False))
+                message = "" if response is None else str(getattr(response, "message", ""))
+            except Exception as exc:
+                success = False
+                message = repr(exc)
+                self.node.get_logger().error(f"VR mode switch service failed: {exc!r}")
 
-        if success:
-            self._ack_target = target
-            self._ack_generation = generation
-            self._ack_timestamp_ns = timestamp_ns
-            self.node.get_logger().info(f"VR mode switch acknowledged: use_vr_mode={target}")
-        else:
-            self.node.get_logger().error(
-                f"VR mode switch rejected: use_vr_mode={target}, message={message!r}"
-            )
-
-        if self._mode_ack_callback is not None and target is not None and generation is not None:
-            self._mode_ack_callback(
-                ModeServiceAcknowledgement(
-                    use_vr_mode=target,
-                    accepted=success,
-                    control_generation=generation,
-                    message=message,
-                    timestamp_ns=timestamp_ns,
+            if success:
+                self._ack_target = target
+                self._ack_generation = generation
+                self._ack_timestamp_ns = timestamp_ns
+                self.node.get_logger().info(f"VR mode switch acknowledged: use_vr_mode={target}")
+            else:
+                self.node.get_logger().error(
+                    f"VR mode switch rejected: use_vr_mode={target}, message={message!r}"
                 )
-            )
 
-        snapshot = self.state_machine.snapshot()
-        desired = None if snapshot.mode is None else snapshot.mode.value == 0
-        if desired is not None and (success or desired != target):
-            self._ensure_mode_service_target(use_vr_mode=desired, control_generation=snapshot.generation)
+            if self._mode_ack_callback is not None and target is not None and generation is not None:
+                self._mode_ack_callback(
+                    ModeServiceAcknowledgement(
+                        use_vr_mode=target,
+                        accepted=success,
+                        control_generation=generation,
+                        message=message,
+                        timestamp_ns=timestamp_ns,
+                    )
+                )
+
+            snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
+            desired = self._desired_service_target(snapshot)
+            if desired is not None and (success or desired != target):
+                self._ensure_mode_service_target(
+                    use_vr_mode=desired,
+                    control_generation=snapshot.generation,
+                )
 
     def is_mode_acknowledged(self, *, use_vr_mode: bool, control_generation: int) -> bool:
         with self._control_override_lock:
@@ -247,19 +270,23 @@ class R1ProRecapVRBridge:
             )
 
     def capture_intervention_action(self, *, now_ns: int | None = None) -> ActionCapture:
-        decision = self.gate.decide(now_ns=now_ns)
-        if not decision.intervention_active:
-            return ActionCapture.invalid("vr_intervention_inactive", source="vr_target20")
-        if self.config.require_switch_service and not self.is_mode_acknowledged(
-            use_vr_mode=True, control_generation=decision.snapshot.generation
-        ):
-            return ActionCapture.invalid("vr_mode_not_acknowledged", source="vr_target20")
-        capture = self.action_assembler.capture_target(
-            now_ns=now_ns,
-            max_age_seconds=self.config.target_max_age_seconds,
-            max_skew_seconds=self.config.target_max_skew_seconds,
-        )
-        return dataclasses.replace(capture, control_generation=decision.snapshot.generation)
+        with self._control_override_lock:
+            decision = self.gate.decide(now_ns=now_ns)
+            if self._policy_override_reason is not None:
+                return ActionCapture.invalid("control_override_active", source="vr_target20")
+            if not decision.intervention_active:
+                return ActionCapture.invalid("vr_intervention_inactive", source="vr_target20")
+            if self.config.require_switch_service and not self.is_mode_acknowledged(
+                use_vr_mode=True,
+                control_generation=decision.snapshot.generation,
+            ):
+                return ActionCapture.invalid("vr_mode_not_acknowledged", source="vr_target20")
+            capture = self.action_assembler.capture_target(
+                now_ns=now_ns,
+                max_age_seconds=self.config.target_max_age_seconds,
+                max_skew_seconds=self.config.target_max_skew_seconds,
+            )
+            return dataclasses.replace(capture, control_generation=decision.snapshot.generation)
 
     def publish_policy_action_if_allowed(
         self,
@@ -281,29 +308,75 @@ class R1ProRecapVRBridge:
                     decision.snapshot,
                 )
             if self._policy_override_reason is not None:
-                return PolicyPublishResult(False, f"policy_control_overridden:{self._policy_override_reason}", decision.snapshot)
+                return PolicyPublishResult(
+                    False,
+                    f"policy_control_overridden:{self._policy_override_reason}",
+                    decision.snapshot,
+                )
             if self.config.require_switch_service and not self.is_mode_acknowledged(
-                use_vr_mode=False, control_generation=decision.snapshot.generation
+                use_vr_mode=False,
+                control_generation=decision.snapshot.generation,
             ):
                 return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
             return self.gate.publish_policy_action_if_allowed(action, publisher, now_ns=now_ns)
 
-    def begin_policy_control_override(self, reason: str, *, now_ns: int | None = None) -> PolicyPublishResult:
+    def begin_policy_control_override(
+        self,
+        reason: str,
+        *,
+        allow_from_intervention: bool = False,
+        now_ns: int | None = None,
+    ) -> PolicyPublishResult:
+        """Arm an explicit control override used only for post-episode reset.
+
+        If S/F was pressed while Mode 0 is active, the operator remains in VR
+        control while the episode is paused.  Pressing R calls this method with
+        ``allow_from_intervention=True``; the bridge then forces
+        ``/switch_control_mode_vr`` to policy/reset control and waits for an ACK
+        before any reset target is published.
+        """
         reason = str(reason).strip()
         if not reason:
             raise ValueError("Policy control override reason must be non-empty")
         with self._control_override_lock:
             decision = self.gate.decide(now_ns=now_ns)
-            if not decision.publish_policy_action:
-                return PolicyPublishResult(False, decision.blocked_reason, decision.snapshot)
-            if self.config.require_switch_service and not self.is_mode_acknowledged(
-                use_vr_mode=False, control_generation=decision.snapshot.generation
-            ):
-                return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
+            if not decision.snapshot.signal_fresh:
+                return PolicyPublishResult(False, "vr_signal_missing_or_stale", decision.snapshot)
             if self._policy_override_reason is not None:
                 return PolicyPublishResult(False, "policy_control_override_already_active", decision.snapshot)
+            if decision.intervention_active and not allow_from_intervention:
+                return PolicyPublishResult(False, "vr_intervention_active", decision.snapshot)
+            if decision.intervention_active and not self.config.require_switch_service:
+                return PolicyPublishResult(
+                    False,
+                    "override_from_intervention_requires_mode_service",
+                    decision.snapshot,
+                )
+            if not decision.intervention_active and not decision.publish_policy_action:
+                return PolicyPublishResult(False, decision.blocked_reason, decision.snapshot)
+
             self._policy_override_reason = reason
+            if self.config.require_switch_service:
+                self._ensure_mode_service_target(
+                    use_vr_mode=False,
+                    control_generation=decision.snapshot.generation,
+                )
             return PolicyPublishResult(True, None, decision.snapshot)
+
+    def is_control_override_ready(self, reason: str, *, now_ns: int | None = None) -> bool:
+        """Return True only when reset commands have exclusive hardware control."""
+        with self._control_override_lock:
+            decision = self.gate.decide(now_ns=now_ns)
+            if self._policy_override_reason != str(reason):
+                return False
+            if not decision.snapshot.signal_fresh:
+                return False
+            if self.config.require_switch_service:
+                return self.is_mode_acknowledged(
+                    use_vr_mode=False,
+                    control_generation=decision.snapshot.generation,
+                )
+            return bool(decision.publish_policy_action)
 
     def publish_control_override_if_allowed(
         self,
@@ -312,37 +385,39 @@ class R1ProRecapVRBridge:
         reason: str,
         now_ns: int | None = None,
     ) -> PolicyPublishResult:
+        """Publish a reset target only while the explicit override is valid."""
         with self._control_override_lock:
             decision = self.gate.decide(now_ns=now_ns)
             if self._policy_override_reason != reason:
                 return PolicyPublishResult(False, "policy_control_override_not_active", decision.snapshot)
-            if self.config.require_switch_service and not self.is_mode_acknowledged(
-                use_vr_mode=False, control_generation=decision.snapshot.generation
-            ):
-                return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
-            published = False
+            if not decision.snapshot.signal_fresh:
+                return PolicyPublishResult(False, "vr_signal_missing_or_stale", decision.snapshot)
+            if self.config.require_switch_service:
+                if not self.is_mode_acknowledged(
+                    use_vr_mode=False,
+                    control_generation=decision.snapshot.generation,
+                ):
+                    return PolicyPublishResult(False, "policy_mode_not_acknowledged", decision.snapshot)
+            elif not decision.publish_policy_action:
+                return PolicyPublishResult(False, decision.blocked_reason, decision.snapshot)
 
-            def guarded() -> None:
-                nonlocal published
-                callback()
-                published = True
-
-            snapshot = self.state_machine.run_if_policy_control(guarded, now_ns=now_ns)
-            if published:
-                return PolicyPublishResult(True, None, snapshot)
-            if not snapshot.signal_fresh:
-                reason_blocked = "vr_signal_missing_or_stale"
-            elif snapshot.intervention_active:
-                reason_blocked = "vr_intervention_active"
-            else:
-                reason_blocked = "unknown_control_mode"
-            return PolicyPublishResult(False, reason_blocked, snapshot)
+            # _vr_pose_callback uses the same RLock, so controller generation
+            # cannot change while the reset callback publishes one target set.
+            callback()
+            return PolicyPublishResult(True, None, decision.snapshot)
 
     def end_policy_control_override(self, reason: str) -> bool:
         with self._control_override_lock:
             if self._policy_override_reason != reason:
                 return False
             self._policy_override_reason = None
+            snapshot = self.state_machine.snapshot()
+            desired = self._desired_service_target(snapshot)
+            if desired is not None:
+                self._ensure_mode_service_target(
+                    use_vr_mode=desired,
+                    control_generation=snapshot.generation,
+                )
             return True
 
     def close(self) -> None:

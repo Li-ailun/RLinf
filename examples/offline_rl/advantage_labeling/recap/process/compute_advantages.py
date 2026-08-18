@@ -61,9 +61,10 @@ except ModuleNotFoundError:  # lerobot < 0.2
 # Make the rlinf package importable regardless of the cwd the user launched from.
 sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
 
-from rlinf.algorithms.offline.process.advantage import (
-    apply_boolean_label,
-    quantile_threshold,
+from rlinf.algorithms.offline.process.advantage import quantile_threshold
+from rlinf.algorithms.offline.process.recap_intervention import (
+    build_intervention_aware_advantages,
+    validate_intervention_advantage_dataframe,
 )
 from rlinf.algorithms.offline.process.distributed import (
     cleanup_distributed,
@@ -894,49 +895,69 @@ def save_advantages_to_dataset(
     rank: int = 0,
     world_size: int = 1,
     tag: str | None = None,
-):
-    """Save advantages parquet directly into the source dataset's meta/ directory.
+) -> dict[str, Any] | None:
+    """Save intervention-aware RECAP advantage labels into ``meta/``.
 
-    Only writes meta/advantages_{tag}.parquet (or meta/advantages.parquet).
-    Does NOT modify info.json, episodes.jsonl, or any data parquet files.
-    Training code loads advantages from this parquet via (episode_index, frame_index) lookup.
-
-    In distributed mode, only rank 0 writes the file.
-
-    Args:
-        dataset_path: Source LeRobot dataset path (writes into its meta/)
-        advantages_df: DataFrame with advantage values
-        threshold: Threshold for positive advantage
-        dataset_type: Dataset type ("sft" forces all-True advantage labels)
-        rank: Current process rank
-        world_size: Total number of processes
-        tag: Optional tag for advantages parquet filename
+    ``advantage_continuous`` is never overwritten by intervention semantics.
+    Instead, ``intervention_flag`` is copied from the converted LeRobot data,
+    ``forced_positive`` mirrors it, and only the final boolean ``advantage``
+    indicator is OR-ed with that forced-positive mask.  The saved sidecar is
+    validated against the dataset before this function returns.
     """
+    audit: dict[str, Any] | None = None
     if rank == 0:
         meta_dir = dataset_path / "meta"
         meta_dir.mkdir(parents=True, exist_ok=True)
 
-        # Build advantages parquet with boolean advantage column
-        save_df = advantages_df.copy()
-        save_df.rename(columns={"advantage": "advantage_continuous"}, inplace=True)
-        if (dataset_type or "").lower() == "sft":
-            save_df["advantage"] = True
-        else:
-            # Shared with STEAM (RECAP uses the inclusive `>=` convention).
-            save_df["advantage"] = apply_boolean_label(
-                save_df["advantage_continuous"], threshold, inclusive=True
-            )
+        save_df, audit = build_intervention_aware_advantages(
+            dataset_path=dataset_path,
+            advantages_df=advantages_df,
+            threshold=threshold,
+            dataset_type=dataset_type,
+        )
+        validate_audit = validate_intervention_advantage_dataframe(
+            dataset_path, save_df, dataset_type=dataset_type
+        )
+        if validate_audit.get("intervention_negative_frames", 0) != 0:
+            raise AssertionError("Intervention advantage validation unexpectedly found negatives")
 
         adv_filename = f"advantages_{tag}.parquet" if tag else "advantages.parquet"
-        save_df.to_parquet(meta_dir / adv_filename, index=False)
+        adv_path = meta_dir / adv_filename
+        save_df.to_parquet(adv_path, index=False)
+
+        audit_filename = (
+            f"advantage_intervention_audit_{tag}.json"
+            if tag
+            else "advantage_intervention_audit.json"
+        )
+        audit_payload = {
+            "schema": "recap_intervention_advantage_audit_v1",
+            "dataset_path": str(dataset_path),
+            "advantage_file": adv_filename,
+            **audit,
+            "validation_passed": True,
+        }
+        (meta_dir / audit_filename).write_text(
+            json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
         if (dataset_type or "").lower() == "sft":
             logger.info(
-                f"  Dataset type is sft, forcing all advantage labels to True ({len(save_df)} entries)"
+                "  Dataset type is sft, forcing all final advantage labels True "
+                f"({len(save_df)} entries)"
+            )
+        if audit["intervention_frames"]:
+            logger.info(
+                "  Intervention override: "
+                f"{audit['intervention_frames']} intervention frames, "
+                f"{audit['forced_positive_uplift_frames']} lifted from threshold-negative to positive"
             )
         logger.info(f"  Saved {adv_filename} to {meta_dir} ({len(save_df)} entries)")
+        logger.info(f"  Saved {audit_filename} to {meta_dir}")
 
     if world_size > 1:
         dist.barrier()
+    return audit
 
 
 def compute_advantages(cfg: DictConfig) -> None:
@@ -1147,7 +1168,7 @@ def compute_advantages(cfg: DictConfig) -> None:
         for ds_path, result in dataset_results.items():
             df = result["df"]
             dataset_type = result["config"].get("type")
-            save_advantages_to_dataset(
+            intervention_audit = save_advantages_to_dataset(
                 dataset_path=ds_path,
                 advantages_df=df,
                 threshold=unified_threshold,
@@ -1172,8 +1193,34 @@ def compute_advantages(cfg: DictConfig) -> None:
                     for p, r in dataset_results.items()
                 ]
 
+                if intervention_audit is not None:
+                    intervention_summary = {
+                        key: intervention_audit[key]
+                        for key in (
+                            "intervention_frames",
+                            "threshold_positive_frames",
+                            "forced_positive_frames",
+                            "forced_positive_uplift_frames",
+                            "final_positive_frames",
+                            "intervention_negative_frames",
+                            "temporal_sidecar_checked",
+                        )
+                        if key in intervention_audit
+                    }
+                    mixture_config["intervention_labeling"] = {
+                        "schema": "recap_intervention_advantage_v1",
+                        "rule": "final_advantage = threshold_positive OR intervention_flag",
+                        "continuous_advantage_preserved": True,
+                        **intervention_summary,
+                    }
+
                 if tag:
-                    mixture_config.setdefault("tags", {})[tag] = tag_stats
+                    per_tag = dict(tag_stats)
+                    if intervention_audit is not None:
+                        per_tag["intervention_labeling"] = mixture_config.get(
+                            "intervention_labeling", {}
+                        )
+                    mixture_config.setdefault("tags", {})[tag] = per_tag
                 else:
                     mixture_config["unified_threshold"] = unified_threshold
                     mixture_config["positive_quantile"] = positive_quantile

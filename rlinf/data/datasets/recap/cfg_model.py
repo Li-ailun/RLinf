@@ -20,6 +20,7 @@ import dataclasses
 import logging
 from typing import Any, Iterator
 
+import numpy as np
 import torch
 
 from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
@@ -29,6 +30,25 @@ from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
 from .common import BaseDataLoaderImpl, ReCapMixtureDataset
 
 logger = logging.getLogger(__name__)
+
+
+def _coerce_single_bool(value: Any) -> bool:
+    if isinstance(value, torch.Tensor):
+        value = value.detach().cpu().numpy()
+    if isinstance(value, np.ndarray):
+        flat = value.reshape(-1)
+        if flat.size != 1:
+            raise ValueError(f"Expected one boolean value, got ndarray shape={value.shape}")
+        value = flat[0]
+    elif isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            raise ValueError(f"Expected one boolean value, got sequence length={len(value)}")
+        value = value[0]
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)) and int(value) in (0, 1):
+        return bool(value)
+    raise ValueError(f"Expected boolean value, got {value!r}")
 
 
 class AdvantagePreservingDataset:
@@ -41,10 +61,12 @@ class AdvantagePreservingDataset:
         advantages_lookup: dict[tuple[int, int], bool] | None = None,
     ):
         self._transformed_dataset = transformed_dataset
+        self._intervention_indices = self._build_intervention_indices(base_dataset)
         self._advantage_by_index = self._build_advantage_index(
             base_dataset, advantages_lookup
         )
         self._base_dataset = base_dataset if self._advantage_by_index is None else None
+        self._validate_intervention_advantages()
 
     @staticmethod
     def _get_hf_dataset(dataset: Any) -> Any:
@@ -57,6 +79,14 @@ class AdvantagePreservingDataset:
             else:
                 return None
         return None
+
+    def _build_intervention_indices(self, base_dataset: Any) -> set[int]:
+        """Return dataset indices whose executed action came from intervention."""
+        hf_dataset = self._get_hf_dataset(base_dataset)
+        if hf_dataset is None or "intervention_flag" not in hf_dataset.column_names:
+            return set()
+        flags = hf_dataset["intervention_flag"]
+        return {i for i, value in enumerate(flags) if _coerce_single_bool(value)}
 
     def _build_advantage_index(
         self,
@@ -76,10 +106,16 @@ class AdvantagePreservingDataset:
             frame_indices = hf_dataset["frame_index"]
             advantage_by_index = {}
             missing_keys = []
+            dataset_keys: set[tuple[int, int]] = set()
             for i in range(len(hf_dataset)):
                 key = (int(ep_indices[i]), int(frame_indices[i]))
+                if key in dataset_keys:
+                    raise ValueError(
+                        f"[AdvantagePreservingDataset] Duplicate dataset key {key}."
+                    )
+                dataset_keys.add(key)
                 if key in advantages_lookup:
-                    advantage_by_index[i] = advantages_lookup[key]
+                    advantage_by_index[i] = bool(advantages_lookup[key])
                 else:
                     missing_keys.append(key)
             if missing_keys:
@@ -89,16 +125,53 @@ class AdvantagePreservingDataset:
                     f"The advantages parquet does not match this dataset. "
                     f"Re-run compute_advantages.py."
                 )
+            extra_keys = set(advantages_lookup) - dataset_keys
+            if extra_keys:
+                raise ValueError(
+                    f"[AdvantagePreservingDataset] advantages lookup has {len(extra_keys)} "
+                    f"unexpected keys (first 5: {sorted(extra_keys)[:5]}). "
+                    "Refusing a stale/mismatched sidecar."
+                )
             return advantage_by_index
 
         if "advantage" in hf_dataset.column_names:
             advantages = hf_dataset["advantage"]
-            return {i: bool(v) for i, v in enumerate(advantages)}
+            return {i: _coerce_single_bool(v) for i, v in enumerate(advantages)}
 
         raise ValueError(
             "[AdvantagePreservingDataset] No advantage data found: "
             "advantages_lookup is None, and 'advantage' column not in dataset. "
             "Run compute_advantages.py first."
+        )
+
+    def _validate_intervention_advantages(self) -> None:
+        """Fail closed before CFG training if any intervention frame is negative."""
+        if not self._intervention_indices:
+            return
+
+        negative: list[int] = []
+        if self._advantage_by_index is not None:
+            negative = [
+                idx
+                for idx in sorted(self._intervention_indices)
+                if not bool(self._advantage_by_index.get(idx, False))
+            ]
+        else:
+            for idx in sorted(self._intervention_indices):
+                sample = self._base_dataset[idx]
+                if "advantage" not in sample or not _coerce_single_bool(sample["advantage"]):
+                    negative.append(idx)
+
+        if negative:
+            raise ValueError(
+                "[AdvantagePreservingDataset] Intervention frames must be forced positive "
+                f"before CFG training; {len(negative)} negative intervention samples found "
+                f"(first 10 indices: {negative[:10]}). Re-run compute_advantages.py or "
+                "relabel_advantages.py with the intervention-aware logic."
+            )
+        logger.info(
+            "[AdvantagePreservingDataset] Verified %d intervention frames are positive.",
+            len(self._intervention_indices),
         )
 
     def __len__(self) -> int:
@@ -127,6 +200,11 @@ class AdvantagePreservingDataset:
                 advantage = bool(advantage.item())
             sample["advantage"] = advantage
 
+        if idx in self._intervention_indices and not _coerce_single_bool(sample["advantage"]):
+            raise ValueError(
+                f"[AdvantagePreservingDataset] Intervention sample idx={idx} became negative "
+                "after dataset transforms. Refusing CFG training."
+            )
         return sample
 
 

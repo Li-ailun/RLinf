@@ -124,7 +124,6 @@ def _make_rollout_client_class(base_module):
             self._shutdown_started = False
             self._last_step_record = None
             self._last_policy_publish_succeeded = False
-            self._last_policy_publish_monotonic_ns = None
             self._last_policy_publish_monotonic_ns: int | None = None
             self._control_tick_index = -1
             self._current_control_tick_index = -1
@@ -134,6 +133,7 @@ def _make_rollout_client_class(base_module):
             self._last_gate_log_ns = 0
             self._last_intervention_rejection_log_ns = 0
             self._reset_duration_sec = max(float(reset_duration_sec), 0.1)
+            self._mode_service_wait_seconds = max(float(mode_service_wait_seconds), 0.1)
             self._vr_target_max_age_sec = float(vr_target_max_age_sec)
             self._vr_target_max_skew_sec = float(vr_target_max_skew_sec)
             self._reset_thread: threading.Thread | None = None
@@ -181,8 +181,9 @@ def _make_rollout_client_class(base_module):
                 f"root={rollout_root}, manifest={round_manifest}"
             )
             self.get_logger().info(
-                "Keys: Enter/Space=start; S/F=final outcome (required for every accepted episode); "
-                "R=end attempt + 3s reset; after reset A=accept, D=discard, Q=discard+quit; Esc=e-stop"
+                "Keys: READY Enter/Space=start, Q=quit; RUNNING S/F=seal+pause immediately; "
+                "PAUSED R=reset; after reset A=accept, D=discard, Q=discard+quit; "
+                "after A/D use Enter/Space for next episode or Q to stop; Esc=e-stop"
             )
             self.get_logger().info(
                 "VR intervention: native Mode 0; record 15 Hz observations with absolute 20D intervention_action. "
@@ -307,28 +308,48 @@ def _make_rollout_client_class(base_module):
                 self._enter_emergency_stop(f"intervention_recording_failure:{type(error).__name__}")
 
         # ------------------------------------------------------------------
-        # Keyboard lifecycle: S/F -> R -> A/D/Q
+        # Keyboard lifecycle: Enter -> S/F pause -> R -> A/D/Q -> Enter/Q
         # ------------------------------------------------------------------
         def _start_episode(self) -> bool:
             if not self._ready():
                 self.get_logger().error("Cannot start: cameras or R1 Pro joint feedback are not ready")
                 return False
+
             decision = self.bridge.gate.decide()
-            if not decision.publish_policy_action or not self.bridge.is_mode_acknowledged(
-                use_vr_mode=False,
-                control_generation=decision.snapshot.generation,
-            ):
+            generation = int(decision.snapshot.generation)
+            if decision.intervention_active:
+                if not self.bridge.is_mode_acknowledged(
+                    use_vr_mode=True,
+                    control_generation=generation,
+                ):
+                    self.get_logger().error(
+                        "Cannot start: Mode 0 is active but VR control is not acknowledged/fresh"
+                    )
+                    return False
+                initial_source = "intervention"
+            elif decision.publish_policy_action:
+                if not self.bridge.is_mode_acknowledged(
+                    use_vr_mode=False,
+                    control_generation=generation,
+                ):
+                    self.get_logger().error(
+                        "Cannot start: POLICY mode is active but policy control is not acknowledged/fresh"
+                    )
+                    return False
+                initial_source = "policy"
+            else:
                 self.get_logger().error(
-                    "Cannot start: R1 Pro must be in fresh acknowledged POLICY mode before Enter/Space"
+                    f"Cannot start: no fresh acknowledged controller ({decision.blocked_reason})"
                 )
                 return False
+
             self._invalidate_policy_state()
             self._emergency_active = False
             self._control_tick_index = -1
             self._current_control_tick_index = -1
             self._current_tick_monotonic_ns = 0
             self._current_tick_wall_ns = 0
-            self._current_control_generation = int(decision.snapshot.generation)
+            self._current_control_generation = generation
             episode_id = self.episode_writer.start(
                 prompt=self.prompt,
                 metadata={
@@ -342,6 +363,9 @@ def _make_rollout_client_class(base_module):
                     "reset_duration_sec": self._reset_duration_sec,
                     "round_id": self._round_id,
                     "policy_id": self._policy_id,
+                    "initial_control_source": initial_source,
+                    "initial_control_generation": generation,
+                    "episode_boundary_semantics": "S_or_F_immediately_seals_recording_before_reset",
                     "intervention_action_semantics": "mode0_absolute_robot_facing_target20",
                     "intervention_record_rate_hz": float(self.args.rate_hz),
                     "temporal_stitch_rate_hz": float(self.args.rate_hz),
@@ -350,7 +374,15 @@ def _make_rollout_client_class(base_module):
                     "vr_target_max_skew_sec": self._vr_target_max_skew_sec,
                 },
             )
-            self.get_logger().info(f"[episode] started {episode_id}")
+            if initial_source == "intervention":
+                self.episode_writer.start_intervention_segment(
+                    control_generation=generation,
+                    started_at_ns=time.time_ns(),
+                    started_monotonic_ns=time.monotonic_ns(),
+                )
+            self.get_logger().info(
+                f"[episode] started {episode_id}; initial_source={initial_source}, generation={generation}"
+            )
             return True
 
         def _handle_control_event(self, event) -> None:
@@ -360,7 +392,7 @@ def _make_rollout_client_class(base_module):
                 return
 
             if event.action == ControlAction.SET_OUTCOME:
-                self.get_logger().info(f"[episode] outcome marked: {event.outcome.value.upper()}")
+                self._pause_episode_with_outcome(event.outcome.value)
                 return
 
             if event.action == ControlAction.REQUEST_RESET:
@@ -378,29 +410,64 @@ def _make_rollout_client_class(base_module):
             if event.action == ControlAction.QUIT:
                 self._request_shutdown()
 
+        def _pause_episode_with_outcome(self, outcome: str) -> None:
+            """Make S/F the exact end of the recorded behavior episode."""
+            if not self.episode_writer.active:
+                self.get_logger().error("[episode] cannot pause: no active episode")
+                self.episode_controller.phase = EpisodePhase.EMERGENCY_STOP
+                return
+            pause_wall_ns = time.time_ns()
+            pause_mono_ns = time.monotonic_ns()
+            try:
+                self.episode_writer.pause_recording(
+                    outcome=outcome,
+                    reason=f"operator_{outcome}",
+                    paused_at_ns=pause_wall_ns,
+                    paused_monotonic_ns=pause_mono_ns,
+                )
+            except Exception as error:
+                self.get_logger().error(f"[episode] failed to seal S/F boundary: {error}")
+                self._enter_emergency_stop(f"episode_pause_failure:{type(error).__name__}")
+                return
+
+            # No hold command is published here.  In POLICY mode this stops all
+            # further policy output; in Mode 0 the VR operator remains physically
+            # in control, but recording is sealed and no more data enters episode.
+            self._invalidate_policy_state()
+            decision = self.bridge.gate.decide(now_ns=pause_mono_ns)
+            source = "intervention" if decision.intervention_active else "policy" if decision.publish_policy_action else "blocked"
+            self.get_logger().info(
+                f"[episode] {outcome.upper()} -> PAUSED immediately; recording sealed after "
+                f"control_tick={self.episode_writer.last_timeline_control_tick}, source={source}. "
+                "No further episode frames or policy actions will be produced. Press R to reset."
+            )
+
         def _request_episode_reset(self) -> None:
             if not self.episode_writer.active:
                 self.get_logger().warning("[RESET] no active episode")
                 return
-            if (
-                self.episode_controller.phase == EpisodePhase.RUNNING
-                and self.episode_controller.outcome is None
-            ):
+            if self.episode_controller.phase == EpisodePhase.PAUSED:
+                if self.episode_controller.outcome is None or not self.episode_writer.recording_paused:
+                    self.get_logger().warning("[RESET] R ignored: S/F must first seal the episode")
+                    return
+            elif self.episode_controller.phase != EpisodePhase.EMERGENCY_STOP:
                 self.get_logger().warning(
-                    "[RESET] every episode requires S or F before R, including correction episodes"
+                    f"[RESET] R ignored from phase={self.episode_controller.phase.value}; press S/F first"
                 )
                 return
+
             result = self.bridge.begin_policy_control_override(
                 RESET_OVERRIDE_REASON,
+                allow_from_intervention=True,
                 now_ns=time.monotonic_ns(),
             )
             if not result.published:
                 self.get_logger().warning(
-                    f"[RESET] R ignored: reset requires fresh acknowledged POLICY control; {result.blocked_reason}"
+                    f"[RESET] R ignored: unable to arm reset control override; {result.blocked_reason}"
                 )
                 return
+
             self._reset_override_active = True
-            self.episode_writer.end_intervention_segment(reason="episode_reset_started")
             self._invalidate_policy_state()
             self.episode_controller.begin_reset()
             self._reset_done.clear()
@@ -412,14 +479,29 @@ def _make_rollout_client_class(base_module):
             )
             self._reset_thread.start()
             self.get_logger().info(
-                f"[RESET] started: both arms + both grippers, {RESET_RATE_HZ:g} Hz for {self._reset_duration_sec:.1f}s"
+                "[RESET] requested. Waiting for exclusive reset-control ACK if needed; "
+                f"then publish both arms + both grippers at {RESET_RATE_HZ:g} Hz for "
+                f"{self._reset_duration_sec:.1f}s."
             )
 
         def _run_reset_worker(self) -> None:
             period = 1.0 / RESET_RATE_HZ
             limit = max(1, int(np.ceil(self._reset_duration_sec * RESET_RATE_HZ)))
-            next_tick = time.monotonic()
             try:
+                acquire_deadline = time.monotonic() + self._mode_service_wait_seconds
+                while not self.bridge.is_control_override_ready(
+                    RESET_OVERRIDE_REASON,
+                    now_ns=time.monotonic_ns(),
+                ):
+                    if self._shutdown_started:
+                        self._reset_error = "collector_shutdown"
+                        return
+                    if time.monotonic() >= acquire_deadline:
+                        self._reset_error = "reset_control_override_ack_timeout"
+                        return
+                    time.sleep(0.01)
+
+                next_tick = time.monotonic()
                 for _ in range(limit):
                     if self._shutdown_started:
                         self._reset_error = "collector_shutdown"
@@ -456,7 +538,8 @@ def _make_rollout_client_class(base_module):
                 return
             self.episode_controller.complete_reset()
             self.get_logger().info(
-                "[RESET] completed. Policy remains blocked. Press A accept, D discard, or Q discard+quit."
+                "[RESET] completed. Recording remains sealed and control remains blocked. "
+                "Press A accept, D discard, or Q discard+quit."
             )
 
         def _finalize_disposition(self, disposition: EpisodeDisposition) -> None:
@@ -497,10 +580,21 @@ def _make_rollout_client_class(base_module):
             if quit_round:
                 self._request_shutdown()
             else:
-                self.get_logger().info("[episode] READY; press Enter/Space for the next attempt")
+                self.get_logger().info(
+                    "[episode] disposition complete -> READY; press Enter/Space to start the next episode, or Q to stop"
+                )
 
         def _enter_emergency_stop(self, reason: str) -> None:
             self._emergency_active = True
+            self.episode_controller.phase = EpisodePhase.EMERGENCY_STOP
+            if self.episode_writer.active and not self.episode_writer.recording_paused:
+                with contextlib.suppress(Exception):
+                    self.episode_writer.pause_recording(
+                        outcome=None,
+                        reason=reason,
+                        paused_at_ns=time.time_ns(),
+                        paused_monotonic_ns=time.monotonic_ns(),
+                    )
             self._invalidate_policy_state()
             if self.execute and self._ready():
                 with contextlib.suppress(Exception):

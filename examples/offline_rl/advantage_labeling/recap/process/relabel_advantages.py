@@ -73,13 +73,35 @@ def _suppress_video_logging() -> None:
 
 _suppress_video_logging()
 
+from rlinf.algorithms.offline.process.advantage import quantile_threshold  # noqa: E402
 from rlinf.algorithms.offline.process.mixture_config import (  # noqa: E402
     read_mixture_config,
     write_mixture_config,
 )
+from rlinf.algorithms.offline.process.recap_intervention import (  # noqa: E402
+    build_intervention_aware_advantages,
+    has_intervention_contract,
+    validate_intervention_advantage_dataframe,
+)
 from rlinf.data.datasets.recap.utils import (  # noqa: E402
     load_return_stats_from_dataset,
 )
+
+
+def _is_r1pro_recap_dataset(dataset_path: Path) -> bool:
+    """Identify converted real R1 Pro RECAP data without changing generic RLinf semantics."""
+    provenance_path = Path(dataset_path) / "meta" / "recap_provenance.json"
+    if not provenance_path.is_file():
+        return False
+    try:
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Cannot parse {provenance_path}: {exc}") from exc
+    return (
+        int(provenance.get("fps", -1)) == 15
+        and provenance.get("intervention_action_semantics")
+        == "absolute_robot_facing_target20"
+    )
 
 
 def _infer_return_range(
@@ -381,17 +403,32 @@ def modify_episodes_with_advantage(
     )
 
 
+def _coerce_single_bool(value) -> bool:
+    if isinstance(value, np.ndarray):
+        flat = value.reshape(-1)
+        if flat.size != 1:
+            raise ValueError(f"Expected one bool, got ndarray shape={value.shape}")
+        value = flat[0]
+    elif isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            raise ValueError(f"Expected one bool, got sequence length={len(value)}")
+        value = value[0]
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)) and int(value) in (0, 1):
+        return bool(value)
+    raise ValueError(f"Expected boolean value, got {value!r}")
+
+
 def _update_single_parquet_file(
     pq_file: Path,
     advantage_lookup: dict[tuple[int, int], int],
-    adv_cont_arr: np.ndarray,
-    threshold: float,
-    vc_arr: np.ndarray | None = None,
-    vn_arr: np.ndarray | None = None,
-    rs_arr: np.ndarray | None = None,
-    ret_arr: np.ndarray | None = None,
+    labeled_arrays: dict[str, np.ndarray],
+    *,
+    include_value_columns: bool,
+    fail_on_missing: bool,
 ) -> tuple[int, int]:
-    """Update a single parquet file with advantage columns. Returns (updated, missing)."""
+    """Embed already-finalized advantage labels; never re-threshold locally."""
     from datasets import Dataset
 
     _suppress_video_logging()
@@ -399,29 +436,71 @@ def _update_single_parquet_file(
     if len(ds) == 0:
         return 0, 0
 
-    # Vectorized lookup
     indices = np.array(
         [
             advantage_lookup.get((int(e), int(f)), -1)
             for e, f in zip(ds["episode_index"], ds["frame_index"])
-        ]
+        ],
+        dtype=np.int64,
     )
     found = indices >= 0
-    safe_idx = np.maximum(indices, 0)
+    missing_count = int((~found).sum())
+    if missing_count and fail_on_missing:
+        missing_keys = [
+            (int(e), int(f))
+            for e, f, ok in zip(ds["episode_index"], ds["frame_index"], found)
+            if not ok
+        ][:5]
+        raise ValueError(
+            f"{pq_file} contains {missing_count} frames absent from advantage sidecar; "
+            f"first keys={missing_keys}. Refusing partial R1 Pro RECAP embedding."
+        )
 
-    adv_values = np.where(found, adv_cont_arr[safe_idx], threshold - 0.1)
-    columns_to_add: dict[str, list] = {
-        "advantage": (adv_values >= threshold).tolist(),
-        "advantage_continuous": adv_values.tolist(),
-    }
-    if vc_arr is not None:
-        for col, arr in [
-            ("value_current", vc_arr),
-            ("value_next", vn_arr),
-            ("reward_sum", rs_arr),
-            ("return", ret_arr),
-        ]:
-            columns_to_add[col] = np.where(found, arr[safe_idx], 0.0).tolist()
+    safe_idx = np.maximum(indices, 0)
+    columns_to_add: dict[str, list] = {}
+    for col in (
+        "advantage",
+        "advantage_continuous",
+        "label_threshold",
+        "threshold_positive",
+        "forced_positive",
+        "positive_reason",
+    ):
+        arr = labeled_arrays[col]
+        if missing_count:
+            if col in {"advantage", "threshold_positive", "forced_positive"}:
+                fallback = False
+            elif col in {"advantage_continuous", "label_threshold"}:
+                fallback = 0.0
+            else:
+                fallback = "missing"
+            values = np.where(found, arr[safe_idx], fallback)
+        else:
+            values = arr[safe_idx]
+        columns_to_add[col] = values.tolist()
+
+    # The raw intervention_flag is behavior provenance, not a derived advantage
+    # label.  If it exists, it must agree with the sidecar before we write.
+    if "intervention_flag" in ds.column_names:
+        raw_intervention = np.asarray(
+            [_coerce_single_bool(v) for v in ds["intervention_flag"]], dtype=bool
+        )
+        expected_intervention = np.where(
+            found, labeled_arrays["intervention_flag"][safe_idx], False
+        ).astype(bool)
+        if bool(np.any(raw_intervention != expected_intervention)):
+            mismatch = np.flatnonzero(raw_intervention != expected_intervention)[:5].tolist()
+            raise ValueError(
+                f"intervention_flag mismatch while embedding {pq_file}; row indices={mismatch}"
+            )
+
+    if include_value_columns:
+        for col in ("value_current", "value_next", "reward_sum", "return"):
+            if col not in labeled_arrays:
+                raise ValueError(f"Missing {col} for full recompute embedding")
+            arr = labeled_arrays[col]
+            values = np.where(found, arr[safe_idx], 0.0) if missing_count else arr[safe_idx]
+            columns_to_add[col] = values.tolist()
 
     existing = set(ds.column_names)
     for col in columns_to_add:
@@ -430,53 +509,56 @@ def _update_single_parquet_file(
     for col, data in columns_to_add.items():
         ds = ds.add_column(col, data)
     ds.to_parquet(str(pq_file))
-    return int(found.sum()), int((~found).sum())
+    return int(found.sum()), missing_count
 
 
 def add_advantages_to_parquet_files(
     data_dir: Path,
-    advantages_df: pd.DataFrame,
-    threshold: float,
+    labeled_df: pd.DataFrame,
     num_workers: int = 1,
-    adv_only: bool = False,
+    *,
+    include_value_columns: bool = False,
+    fail_on_missing: bool = False,
 ) -> tuple[int, int]:
-    """Write advantage columns to parquet files.
+    """Embed finalized labels into data parquet files with exact-key checks."""
+    required = {
+        "episode_index",
+        "frame_index",
+        "advantage",
+        "advantage_continuous",
+        "label_threshold",
+        "threshold_positive",
+        "intervention_flag",
+        "forced_positive",
+        "positive_reason",
+    }
+    if include_value_columns:
+        required |= {"value_current", "value_next", "reward_sum", "return"}
+    missing = required - set(labeled_df.columns)
+    if missing:
+        raise ValueError(f"Labeled advantages missing columns for embedding: {sorted(missing)}")
 
-    adv_only=True writes only advantage/advantage_continuous (threshold relabeling).
-    """
-    advantages_df = advantages_df.copy()
-    if adv_only:
-        if "advantage_continuous" not in advantages_df.columns:
-            raise ValueError(
-                "advantages_df must contain 'advantage_continuous' for threshold-only relabeling."
-            )
-    else:
-        advantages_df["advantage_continuous"] = advantages_df["advantage"]
+    duplicated = labeled_df.duplicated(["episode_index", "frame_index"], keep=False)
+    if bool(duplicated.any()):
+        raise ValueError("Duplicate advantage keys before parquet embedding")
 
-    ep_arr = advantages_df["episode_index"].values.astype(np.int64)
-    fr_arr = advantages_df["frame_index"].values.astype(np.int64)
-    adv_cont_arr = advantages_df["advantage_continuous"].values
-    extra = {}
-    if not adv_only:
-        extra = {
-            k: advantages_df[v].values
-            for k, v in {
-                "vc_arr": "value_current",
-                "vn_arr": "value_next",
-                "rs_arr": "reward_sum",
-                "ret_arr": "return",
-            }.items()
-        }
+    ep_arr = labeled_df["episode_index"].to_numpy(dtype=np.int64)
+    fr_arr = labeled_df["frame_index"].to_numpy(dtype=np.int64)
+    lookup = {(int(ep_arr[i]), int(fr_arr[i])): i for i in range(len(labeled_df))}
+    arrays = {col: labeled_df[col].to_numpy() for col in required - {"episode_index", "frame_index"}}
 
-    lookup = {(int(ep_arr[i]), int(fr_arr[i])): i for i in range(len(advantages_df))}
-    parquet_files = list(data_dir.rglob("*.parquet"))
+    parquet_files = sorted(data_dir.rglob("*.parquet"))
     if not parquet_files:
         return 0, 0
     logger.info(f"  Found {len(parquet_files)} parquet files to update")
 
     def _process(pq_file):
         return _update_single_parquet_file(
-            pq_file, lookup, adv_cont_arr, threshold, **extra
+            pq_file,
+            lookup,
+            arrays,
+            include_value_columns=include_value_columns,
+            fail_on_missing=fail_on_missing,
         )
 
     workers = max(min(num_workers, len(parquet_files)), 1)
@@ -494,25 +576,31 @@ def add_advantages_to_parquet_files(
     total_missing = sum(m for _, m in results)
     logger.info(f"  Updated {total_updated} samples with advantages")
     if total_missing > 0:
-        logger.warning(f"  {total_missing} samples missing advantage (set to negative)")
+        message = f"  {total_missing} samples missing advantage"
+        if fail_on_missing:
+            raise ValueError(message)
+        logger.warning(message + " (set to fallback values for generic dataset compatibility)")
     return total_updated, total_missing
 
 
 def build_save_advantages_df(
+    dataset_path: Path,
     advantages_df: pd.DataFrame,
     threshold: float,
-) -> pd.DataFrame:
-    """Return a DataFrame with bool and continuous advantage columns ready to save."""
-    save_df = advantages_df.copy()
-    if "advantage_continuous" not in save_df.columns:
-        if "advantage" not in save_df.columns:
-            raise ValueError(
-                "advantages_df must contain either 'advantage_continuous' or 'advantage'."
-            )
-        save_df.rename(columns={"advantage": "advantage_continuous"}, inplace=True)
-
-    save_df["advantage"] = save_df["advantage_continuous"] >= threshold
-    return save_df
+    *,
+    dataset_type: str | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Build and validate final RECAP labels for one dataset."""
+    save_df, audit = build_intervention_aware_advantages(
+        dataset_path,
+        advantages_df,
+        threshold,
+        dataset_type=dataset_type,
+    )
+    validate_intervention_advantage_dataframe(
+        dataset_path, save_df, dataset_type=dataset_type
+    )
+    return save_df, audit
 
 
 def update_mixture_config(
@@ -523,6 +611,7 @@ def update_mixture_config(
     advantage_tag: str | None,
     global_return_min: float | None,
     global_return_max: float | None,
+    intervention_audit: dict | None = None,
 ) -> None:
     """Update meta/mixture_config.yaml for the current relabeling run."""
     mixture = read_mixture_config(mixture_root)
@@ -545,6 +634,30 @@ def update_mixture_config(
 
     mixture["unified_threshold"] = unified_threshold
     mixture["positive_quantile"] = positive_quantile
+    if intervention_audit is not None:
+        summary = {
+            key: intervention_audit[key]
+            for key in (
+                "intervention_frames",
+                "threshold_positive_frames",
+                "forced_positive_frames",
+                "forced_positive_uplift_frames",
+                "final_positive_frames",
+                "intervention_negative_frames",
+                "temporal_sidecar_checked",
+            )
+            if key in intervention_audit
+        }
+        mixture["intervention_labeling"] = {
+            "schema": "recap_intervention_advantage_v1",
+            "rule": "final_advantage = threshold_positive OR intervention_flag",
+            "continuous_advantage_preserved": True,
+            **summary,
+        }
+        if advantage_tag:
+            mixture.setdefault("tags", {}).setdefault(advantage_tag, {})[
+                "intervention_labeling"
+            ] = mixture["intervention_labeling"]
 
     mixture_path = write_mixture_config(mixture_root, mixture)
 
@@ -724,8 +837,8 @@ def main() -> None:
         dataset_results.append((ds_path, df))
 
     combined_advantages = np.concatenate(all_advantages)
-    unified_threshold = float(
-        np.percentile(combined_advantages, (1.0 - args.positive_quantile) * 100)
+    unified_threshold = quantile_threshold(
+        combined_advantages, args.positive_quantile
     )
     logger.info(
         f"Unified threshold ({(1 - args.positive_quantile) * 100:.0f}th percentile): {unified_threshold:.4f}"
@@ -766,6 +879,15 @@ def main() -> None:
         meta_dir = target_path / "meta"
         data_dir = target_path / "data"
         meta_dir.mkdir(parents=True, exist_ok=True)
+
+        # Always rebuild final binary labels from the source dataset's authoritative
+        # intervention_flag.  This prevents threshold-only relabeling from erasing
+        # forced-positive correction frames.
+        save_df, intervention_audit = build_save_advantages_df(
+            ds_path, df, unified_threshold
+        )
+
+        strict_r1pro = _is_r1pro_recap_dataset(ds_path) or has_intervention_contract(ds_path)
         if not args.skip_embed:
             if not data_dir.exists():
                 logger.warning(
@@ -774,30 +896,51 @@ def main() -> None:
             else:
                 add_advantages_to_parquet_files(
                     data_dir,
-                    build_save_advantages_df(df, unified_threshold)
-                    if not recompute
-                    else df,
-                    unified_threshold,
+                    save_df,
                     num_workers=num_workers,
-                    adv_only=not recompute,
+                    include_value_columns=recompute,
+                    fail_on_missing=strict_r1pro,
                 )
         else:
             logger.info("  Skipping data parquet embedding (--skip_embed)")
 
-        save_df = build_save_advantages_df(df, unified_threshold)
         adv_filename = (
             f"advantages_{output_tag}.parquet" if output_tag else "advantages.parquet"
         )
         save_df.to_parquet(meta_dir / adv_filename, index=False)
         logger.info(f"  Saved {adv_filename} ({len(save_df)} entries)")
+
+        audit_filename = (
+            f"advantage_intervention_audit_{output_tag}.json"
+            if output_tag
+            else "advantage_intervention_audit.json"
+        )
+        audit_payload = {
+            "schema": "recap_intervention_advantage_audit_v1",
+            "dataset_path": str(ds_path),
+            "advantage_file": adv_filename,
+            **intervention_audit,
+            "validation_passed": True,
+        }
+        (meta_dir / audit_filename).write_text(
+            json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        logger.info(f"  Saved {audit_filename}")
+
         episodes_path = meta_dir / "episodes.jsonl"
         if episodes_path.exists():
-            modify_episodes_with_advantage(
-                episodes_path,
-                episodes_path,
-                df.copy(),
-                unified_threshold,
-            )
+            if _is_r1pro_recap_dataset(target_path):
+                logger.info(
+                    "  Preserving R1 Pro RECAP ground-truth episodes.jsonl is_success; "
+                    "advantage labels must not rewrite task outcome."
+                )
+            else:
+                modify_episodes_with_advantage(
+                    episodes_path,
+                    episodes_path,
+                    df.copy(),
+                    unified_threshold,
+                )
         else:
             logger.warning(f"  No episodes.jsonl at {meta_dir}")
         update_mixture_config(
@@ -808,6 +951,7 @@ def main() -> None:
             advantage_tag=output_tag,
             global_return_min=global_return_min,
             global_return_max=global_return_max,
+            intervention_audit=intervention_audit,
         )
 
     logger.info("Recompute advantages complete.")

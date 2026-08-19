@@ -52,7 +52,13 @@ def _coerce_single_bool(value: Any) -> bool:
 
 
 class AdvantagePreservingDataset:
-    """Wrapper to preserve advantage through the OpenPI transform pipeline."""
+    """Preserve binary advantage labels for every finalized active-control frame.
+
+    Controller-switch waiting intervals are excluded by the collector/converter,
+    so every LeRobot frame is a real POLICY or intervention action-supervision
+    sample. CFG therefore keeps the historical all-frame sampling behavior while
+    still failing closed if an intervention frame is not forced positive.
+    """
 
     def __init__(
         self,
@@ -61,6 +67,7 @@ class AdvantagePreservingDataset:
         advantages_lookup: dict[tuple[int, int], bool] | None = None,
     ):
         self._transformed_dataset = transformed_dataset
+        self._hf_dataset = self._get_hf_dataset(base_dataset)
         self._intervention_indices = self._build_intervention_indices(base_dataset)
         self._advantage_by_index = self._build_advantage_index(
             base_dataset, advantages_lookup
@@ -80,13 +87,19 @@ class AdvantagePreservingDataset:
                 return None
         return None
 
+    @staticmethod
+    def _column_bool_array(hf_dataset: Any, column: str) -> np.ndarray:
+        return np.asarray(
+            [_coerce_single_bool(value) for value in hf_dataset[column]], dtype=bool
+        )
+
     def _build_intervention_indices(self, base_dataset: Any) -> set[int]:
-        """Return dataset indices whose executed action came from intervention."""
+        """Return raw dataset indices whose executed action came from intervention."""
         hf_dataset = self._get_hf_dataset(base_dataset)
         if hf_dataset is None or "intervention_flag" not in hf_dataset.column_names:
             return set()
-        flags = hf_dataset["intervention_flag"]
-        return {i for i, value in enumerate(flags) if _coerce_single_bool(value)}
+        flags = self._column_bool_array(hf_dataset, "intervention_flag")
+        return set(np.flatnonzero(flags).tolist())
 
     def _build_advantage_index(
         self,
@@ -178,31 +191,37 @@ class AdvantagePreservingDataset:
         return len(self._transformed_dataset)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        sample = self._transformed_dataset[idx]
+        logical_len = len(self)
+        if idx < 0:
+            idx += logical_len
+        if idx < 0 or idx >= logical_len:
+            raise IndexError(idx)
+        raw_idx = idx
+        sample = self._transformed_dataset[raw_idx]
 
         if self._advantage_by_index is not None:
-            if idx not in self._advantage_by_index:
+            if raw_idx not in self._advantage_by_index:
                 raise KeyError(
-                    f"[AdvantagePreservingDataset] Index {idx} not found in advantage index. "
-                    f"Dataset size: {len(self._transformed_dataset)}, "
+                    f"[AdvantagePreservingDataset] Raw index {raw_idx} not found in advantage "
+                    f"index. Raw dataset size: {len(self._transformed_dataset)}, "
                     f"advantage index size: {len(self._advantage_by_index)}."
                 )
-            sample["advantage"] = self._advantage_by_index[idx]
+            sample["advantage"] = self._advantage_by_index[raw_idx]
         else:
-            base_sample = self._base_dataset[idx]
+            base_sample = self._base_dataset[raw_idx]
             if "advantage" not in base_sample:
                 raise KeyError(
                     f"[AdvantagePreservingDataset] 'advantage' key not found in base_sample "
-                    f"at index {idx}. Run compute_advantages.py first."
+                    f"at raw index {raw_idx}. Run compute_advantages.py first."
                 )
             advantage = base_sample["advantage"]
             if isinstance(advantage, torch.Tensor):
                 advantage = bool(advantage.item())
             sample["advantage"] = advantage
 
-        if idx in self._intervention_indices and not _coerce_single_bool(sample["advantage"]):
+        if raw_idx in self._intervention_indices and not _coerce_single_bool(sample["advantage"]):
             raise ValueError(
-                f"[AdvantagePreservingDataset] Intervention sample idx={idx} became negative "
+                f"[AdvantagePreservingDataset] Intervention raw_idx={raw_idx} became negative "
                 "after dataset transforms. Refusing CFG training."
             )
         return sample

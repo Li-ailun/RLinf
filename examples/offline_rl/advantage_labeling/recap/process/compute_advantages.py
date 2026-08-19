@@ -64,6 +64,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
 from rlinf.algorithms.offline.process.advantage import quantile_threshold
 from rlinf.algorithms.offline.process.recap_intervention import (
     build_intervention_aware_advantages,
+    select_threshold_calibration_scores,
     validate_intervention_advantage_dataframe,
 )
 from rlinf.algorithms.offline.process.distributed import (
@@ -931,7 +932,7 @@ def save_advantages_to_dataset(
             else "advantage_intervention_audit.json"
         )
         audit_payload = {
-            "schema": "recap_intervention_advantage_audit_v1",
+            "schema": "recap_intervention_advantage_audit_v3_active_control",
             "dataset_path": str(dataset_path),
             "advantage_file": adv_filename,
             **audit,
@@ -1100,10 +1101,14 @@ def compute_advantages(cfg: DictConfig) -> None:
                 df = local_df
 
             df["dataset_name"] = ds_path.name
-            all_advantages.append(df["advantage"].values)
+            threshold_scores, threshold_audit = select_threshold_calibration_scores(
+                ds_path, df, score_column="advantage"
+            )
+            all_advantages.append(threshold_scores)
             dataset_results[ds_path] = {
                 "df": df,
                 "config": OmegaConf.to_container(ds_cfg),
+                "threshold_audit": threshold_audit,
             }
 
             if rank == 0 and len(df) > 0:
@@ -1115,6 +1120,11 @@ def compute_advantages(cfg: DictConfig) -> None:
                 logger.info(f"  V(o_t) mean: {df['value_current'].mean():.4f}")
                 logger.info(f"  V(o_N) mean: {df['value_next'].mean():.4f}")
                 logger.info(f"  reward_sum mean: {df['reward_sum'].mean():.4f}")
+                logger.info(
+                    "  CFG threshold calibration: "
+                    f"{len(threshold_scores)}/{len(df)} anchors "
+                    "(all active-control frames; switch waits are absent)"
+                )
 
         global_pbar.close()
 
@@ -1128,8 +1138,8 @@ def compute_advantages(cfg: DictConfig) -> None:
             logger.info("Unified Advantage Threshold (across ALL datasets)")
             logger.info(f"{'=' * 60}")
             logger.info(f"  Number of datasets: {len(all_advantages)}")
-            logger.info(f"  Samples per dataset: {[len(a) for a in all_advantages]}")
-            logger.info(f"  Total samples: {len(combined_advantages)}")
+            logger.info(f"  Eligible samples per dataset: {[len(a) for a in all_advantages]}")
+            logger.info(f"  Total threshold-calibration samples: {len(combined_advantages)}")
             logger.info(
                 f"  Combined advantage range: [{combined_advantages.min():.4f}, {combined_advantages.max():.4f}]"
             )
@@ -1163,6 +1173,8 @@ def compute_advantages(cfg: DictConfig) -> None:
         tag_stats = {
             "unified_threshold": unified_threshold,
             "positive_quantile": positive_quantile,
+            "threshold_calibration_frames": int(len(combined_advantages)),
+            "threshold_calibration_rule": "all active-control frames",
         }
 
         for ds_path, result in dataset_results.items():
@@ -1197,19 +1209,24 @@ def compute_advantages(cfg: DictConfig) -> None:
                     intervention_summary = {
                         key: intervention_audit[key]
                         for key in (
+                            "policy_frames",
                             "intervention_frames",
                             "threshold_positive_frames",
                             "forced_positive_frames",
                             "forced_positive_uplift_frames",
                             "final_positive_frames",
                             "intervention_negative_frames",
+                            "action_source_feature_present",
+                            "source_segment_index_feature_present",
                             "temporal_sidecar_checked",
                         )
                         if key in intervention_audit
                     }
                     mixture_config["intervention_labeling"] = {
-                        "schema": "recap_intervention_advantage_v1",
+                        "schema": "recap_intervention_advantage_v3_active_control",
                         "rule": "final_advantage = threshold_positive OR intervention_flag",
+                        "threshold_rule": "quantile computed from all active-control frames",
+                        "cfg_sampling_rule": "sample all finalized active-control frames; switch waits are absent",
                         "continuous_advantage_preserved": True,
                         **intervention_summary,
                     }

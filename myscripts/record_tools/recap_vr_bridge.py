@@ -129,7 +129,18 @@ class R1ProRecapVRBridge:
             if values is None:
                 self.node.get_logger().error(f"Ignoring malformed {name} message on {topic}")
                 return
-            self.action_assembler.update_target(name, values, timestamp_ns=time.monotonic_ns())
+            timestamp_ns = time.monotonic_ns()
+            with self._control_override_lock:
+                snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
+                if not snapshot.signal_fresh or snapshot.mode is None or int(snapshot.mode.value) != 0:
+                    return
+                if self._policy_override_reason is not None:
+                    return
+                if self.config.require_switch_service and not (
+                    self._ack_target is True and self._ack_generation == int(snapshot.generation)
+                ):
+                    return
+                self.action_assembler.update_target(name, values, timestamp_ns=timestamp_ns)
 
         self._subscriptions.append(
             self.node.create_subscription(self._joint_state_type, topic, callback, self.config.qos_depth)
@@ -143,7 +154,18 @@ class R1ProRecapVRBridge:
             if values is None:
                 self.node.get_logger().error(f"Ignoring malformed {name} message on {topic}")
                 return
-            self.action_assembler.update_target(name, values, timestamp_ns=time.monotonic_ns())
+            timestamp_ns = time.monotonic_ns()
+            with self._control_override_lock:
+                snapshot = self.state_machine.snapshot(now_ns=timestamp_ns)
+                if not snapshot.signal_fresh or snapshot.mode is None or int(snapshot.mode.value) != 0:
+                    return
+                if self._policy_override_reason is not None:
+                    return
+                if self.config.require_switch_service and not (
+                    self._ack_target is True and self._ack_generation == int(snapshot.generation)
+                ):
+                    return
+                self.action_assembler.update_target(name, values, timestamp_ns=timestamp_ns)
 
         self._subscriptions.append(
             self.node.create_subscription(ros_type, topic, callback, self.config.qos_depth)
@@ -236,6 +258,11 @@ class R1ProRecapVRBridge:
                 self._ack_target = target
                 self._ack_generation = generation
                 self._ack_timestamp_ns = timestamp_ns
+                # The intervention cache is intentionally empty at the VR ACK boundary.
+                # Therefore the first valid 20D intervention_action can only be assembled
+                # from target callbacks observed after the hardware switched to VR control.
+                if target is True:
+                    self.action_assembler.clear_targets()
                 self.node.get_logger().info(f"VR mode switch acknowledged: use_vr_mode={target}")
             else:
                 self.node.get_logger().error(
@@ -268,6 +295,10 @@ class R1ProRecapVRBridge:
                 and self._ack_generation == int(control_generation)
                 and self._ack_timestamp_ns is not None
             )
+
+    def requested_snapshot(self, *, now_ns: int | None = None) -> Any:
+        """Expose the fresh/raw headset request for collector audit labels."""
+        return self.state_machine.snapshot(now_ns=now_ns)
 
     def capture_intervention_action(self, *, now_ns: int | None = None) -> ActionCapture:
         with self._control_override_lock:

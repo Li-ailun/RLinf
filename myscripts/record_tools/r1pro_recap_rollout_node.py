@@ -27,6 +27,7 @@ from keyboard_episode_controller import (  # noqa: E402
     EpisodePhase,
     TerminalKeyReader,
 )
+from recap_intervention_core import ControlPhase  # noqa: E402
 from recap_vr_bridge import R1ProRecapVRBridge, R1ProVRRosConfig  # noqa: E402
 
 RESET_OVERRIDE_REASON = "recap_keyboard_home_reset"
@@ -136,6 +137,7 @@ def _make_rollout_client_class(base_module):
             self._mode_service_wait_seconds = max(float(mode_service_wait_seconds), 0.1)
             self._vr_target_max_age_sec = float(vr_target_max_age_sec)
             self._vr_target_max_skew_sec = float(vr_target_max_skew_sec)
+            self._control_phase = ControlPhase.POLICY_ACTIVE
             self._reset_thread: threading.Thread | None = None
             self._reset_done = threading.Event()
             self._reset_error: str | None = None
@@ -186,35 +188,86 @@ def _make_rollout_client_class(base_module):
                 "after A/D use Enter/Space for next episode or Q to stop; Esc=e-stop"
             )
             self.get_logger().info(
-                "VR intervention: native Mode 0; record 15 Hz observations with absolute 20D intervention_action. "
-                "No policy shadow inference or shadow policy action is recorded."
+                "VR intervention: POLICY and intervention are each recorded at 15 Hz. "
+                "Mode-switch waiting intervals are not recorded; policy inference/output stops in Mode 0."
             )
 
         # ------------------------------------------------------------------
         # Mode transitions and control loop
         # ------------------------------------------------------------------
+        def _set_control_phase(self, phase: ControlPhase) -> None:
+            if phase == self._control_phase:
+                return
+            self._control_phase = phase
+            self.get_logger().info(f"[control] phase -> {phase.value}")
+
         def _on_mode_transition(self, transition, control_generation: int) -> None:
+            """Pause recording at ownership edges; resume only on the new controller's first valid action."""
+            now_ns = time.monotonic_ns()
+            # A policy chunk/query from the previous physical state must never survive
+            # a POLICY<->VR ownership change.  In-flight results become stale and no
+            # new policy inference is started while Mode 0 is requested.
             self._invalidate_policy_state()
             if transition.takeover_started:
                 if self.episode_writer.active and self.episode_controller.phase == EpisodePhase.RUNNING:
-                    self.episode_writer.start_intervention_segment(
-                        control_generation=control_generation,
-                        started_at_ns=time.time_ns(),
-                        started_monotonic_ns=time.monotonic_ns(),
-                    )
+                    self.episode_writer.note_intervention_request()
+                self._set_control_phase(ControlPhase.WAITING_INTERVENTION)
                 self.get_logger().info(
-                    f"[MODE 0] intervention started generation={control_generation}; old policy chunk invalidated"
+                    f"[MODE 0] requested generation={control_generation}; policy output/inference stopped. "
+                    "Behavior recording waits for the first valid post-ACK intervention_action."
                 )
             elif transition.takeover_ended:
                 if self.episode_writer.active:
                     self.episode_writer.end_intervention_segment(
-                        reason="vr_released",
+                        reason="vr_release_requested",
                         finished_at_ns=time.time_ns(),
-                        finished_monotonic_ns=time.monotonic_ns(),
+                        finished_monotonic_ns=now_ns,
                     )
+                self._set_control_phase(ControlPhase.WAITING_POLICY)
                 self.get_logger().info(
-                    f"[POLICY] VR released generation={control_generation}; next policy action must come from a fresh query"
+                    f"[POLICY] requested generation={control_generation}; intervention recording stopped. "
+                    "Behavior recording waits for the first fresh post-intervention policy action."
                 )
+
+        def _record_intervention_cycle(
+            self,
+            *,
+            now_ns: int,
+            control_generation: int,
+            requested_control_mode: int,
+        ) -> bool:
+            capture = self.bridge.capture_intervention_action(now_ns=now_ns)
+            if not (
+                capture.valid
+                and capture.strict_training_valid
+                and capture.values is not None
+                and capture.control_generation == control_generation
+            ):
+                return False
+            obs = self._build_obs()
+            try:
+                self.episode_writer.start_intervention_segment(
+                    control_generation=control_generation,
+                    started_at_ns=self._current_tick_wall_ns,
+                    started_monotonic_ns=self._current_tick_monotonic_ns,
+                )
+                self.episode_writer.append_intervention_frame(
+                    images={name: np.asarray(image).copy() for name, image in obs["images"].items()},
+                    state20=np.asarray(obs["state"], dtype=np.float32),
+                    intervention_action20=np.asarray(capture.values, dtype=np.float32),
+                    timestamp_ns=self._current_tick_wall_ns,
+                    monotonic_timestamp_ns=self._current_tick_monotonic_ns,
+                    control_tick_index=self._current_control_tick_index,
+                    control_generation=control_generation,
+                    intervention_action_timestamp_ns=int(capture.timestamp_ns),
+                    requested_control_mode=requested_control_mode,
+                    control_phase=ControlPhase.INTERVENTION_ACTIVE.value,
+                )
+            except Exception as error:
+                self.get_logger().error(f"[intervention] recording failed: {error}")
+                return False
+            self._set_control_phase(ControlPhase.INTERVENTION_ACTIVE)
+            return True
 
         def _control_timer(self):
             for key in self.key_reader.poll():
@@ -227,85 +280,72 @@ def _make_rollout_client_class(base_module):
                 return
             if self.episode_controller.phase != EpisodePhase.RUNNING:
                 return
+            if not self._ready():
+                self._enter_emergency_stop("runtime_observation_not_ready")
+                return
 
-            # One RUNNING callback is one nominal behavior tick.  Every recorded
-            # POLICY/intervention frame is stamped with this same tick identity;
-            # missing behavior on any tick is therefore detectable at conversion.
-            self._control_tick_index += 1
-            self._current_control_tick_index = self._control_tick_index
-            self._current_tick_monotonic_ns = time.monotonic_ns()
+            now_ns = time.monotonic_ns()
+            snapshot = self.bridge.requested_snapshot(now_ns=now_ns)
+            if not snapshot.signal_fresh or snapshot.mode is None:
+                self._enter_emergency_stop("vr_signal_missing_or_stale")
+                return
+            requested_mode = int(snapshot.mode.value)
+            raw_generation = int(snapshot.generation)
+
+            # These timestamps describe the candidate behavior sample.  A logical
+            # control tick is committed only if POLICY or intervention writes one
+            # real active-control frame.  Controller-switch waiting therefore
+            # consumes wall-clock time but no dataset frame/tick.
+            next_tick = self._control_tick_index + 1
+            self._current_control_tick_index = next_tick
+            self._current_tick_monotonic_ns = now_ns
             self._current_tick_wall_ns = time.time_ns()
+            self._current_control_generation = raw_generation
+            before_count = self.episode_writer.timeline_frame_count
 
-            now_ns = self._current_tick_monotonic_ns
-            decision = self.bridge.gate.decide(now_ns=now_ns)
-            self._current_control_generation = int(decision.snapshot.generation)
-            if decision.intervention_active:
-                generation = decision.snapshot.generation
-                # start_intervention_segment is idempotent for the same generation.
-                if self.episode_writer.active:
-                    self.episode_writer.start_intervention_segment(
-                        control_generation=generation,
-                        started_at_ns=self._current_tick_wall_ns,
-                        started_monotonic_ns=self._current_tick_monotonic_ns,
-                    )
+            if requested_mode == 0:
+                if before_count <= 0:
+                    self._enter_emergency_stop("intervention_before_first_policy_frame")
+                    return
                 if not self.bridge.is_mode_acknowledged(
                     use_vr_mode=True,
-                    control_generation=generation,
+                    control_generation=raw_generation,
                 ):
                     return
-                self._record_intervention_cycle(now_ns=now_ns, control_generation=generation)
-                return
-
-            if decision.publish_policy_action:
+                wrote = self._record_intervention_cycle(
+                    now_ns=now_ns,
+                    control_generation=raw_generation,
+                    requested_control_mode=requested_mode,
+                )
+                if not wrote:
+                    self.episode_writer.note_invalid_intervention_action()
+                    return
+            else:
                 if not self.bridge.is_mode_acknowledged(
                     use_vr_mode=False,
-                    control_generation=decision.snapshot.generation,
+                    control_generation=raw_generation,
                 ):
                     return
-                # Existing OpenPI client remains owner of observation construction,
-                # RTC, async inference, safety filtering, and policy action formatting.
+                # The previous policy chunk was invalidated on the mode edge.
+                # The inherited OpenPI/RTC loop may start/await a fresh query; until
+                # an action is actually published, no behavior frame is recorded.
                 super()._control_timer()
-                return
+                wrote = self.episode_writer.timeline_frame_count == before_count + 1
+                if not wrote:
+                    return
+                self._set_control_phase(ControlPhase.POLICY_ACTIVE)
 
-            # Missing/stale heartbeat: fail closed and invalidate executable policy state.
-            if self.action_chunk_raw is not None or self.async_next_chunk is not None:
-                self._invalidate_policy_state()
-            if now_ns - self._last_gate_log_ns >= 1_000_000_000:
-                self._last_gate_log_ns = now_ns
-                self.get_logger().warning(f"[control] policy blocked: {decision.blocked_reason}")
-
-        def _record_intervention_cycle(self, *, now_ns: int, control_generation: int) -> None:
-            if not self._ready():
+            if self.episode_controller.phase != EpisodePhase.RUNNING:
                 return
-            obs = self._build_obs()
-            capture = self.bridge.capture_intervention_action(now_ns=now_ns)
-            if not (
-                capture.valid
-                and capture.strict_training_valid
-                and capture.values is not None
-                and capture.control_generation == control_generation
-            ):
-                self.episode_writer.note_invalid_intervention_action()
-                if now_ns - self._last_intervention_rejection_log_ns >= 1_000_000_000:
-                    self._last_intervention_rejection_log_ns = now_ns
-                    self.get_logger().warning(
-                        f"[intervention] waiting for strict 20D intervention_action: {capture.reason}"
-                    )
-                return
-            try:
-                self.episode_writer.append_intervention_frame(
-                    images={name: np.asarray(image).copy() for name, image in obs["images"].items()},
-                    state20=np.asarray(obs["state"], dtype=np.float32),
-                    intervention_action20=np.asarray(capture.values, dtype=np.float32),
-                    timestamp_ns=self._current_tick_wall_ns,
-                    monotonic_timestamp_ns=self._current_tick_monotonic_ns,
-                    control_tick_index=self._current_control_tick_index,
-                    control_generation=control_generation,
-                    intervention_action_timestamp_ns=int(capture.timestamp_ns),
+            after_count = self.episode_writer.timeline_frame_count
+            if after_count != before_count + 1 or self.episode_writer.last_timeline_control_tick != next_tick:
+                self.get_logger().error(
+                    f"[timeline] active-control cycle produced {after_count - before_count} frames "
+                    f"at logical_tick={next_tick}; expected exactly 1"
                 )
-            except Exception as error:
-                self.get_logger().error(f"[intervention] recording failed: {error}")
-                self._enter_emergency_stop(f"intervention_recording_failure:{type(error).__name__}")
+                self._enter_emergency_stop("behavior_tick_not_exactly_once")
+                return
+            self._control_tick_index = next_tick
 
         # ------------------------------------------------------------------
         # Keyboard lifecycle: Enter -> S/F pause -> R -> A/D/Q -> Enter/Q
@@ -318,15 +358,11 @@ def _make_rollout_client_class(base_module):
             decision = self.bridge.gate.decide()
             generation = int(decision.snapshot.generation)
             if decision.intervention_active:
-                if not self.bridge.is_mode_acknowledged(
-                    use_vr_mode=True,
-                    control_generation=generation,
-                ):
-                    self.get_logger().error(
-                        "Cannot start: Mode 0 is active but VR control is not acknowledged/fresh"
-                    )
-                    return False
-                initial_source = "intervention"
+                self.get_logger().error(
+                    "Cannot start a RECAP correction episode in Mode 0. Start in POLICY mode, "
+                    "record at least one policy frame, then intervene."
+                )
+                return False
             elif decision.publish_policy_action:
                 if not self.bridge.is_mode_acknowledged(
                     use_vr_mode=False,
@@ -345,6 +381,7 @@ def _make_rollout_client_class(base_module):
 
             self._invalidate_policy_state()
             self._emergency_active = False
+            self._control_phase = ControlPhase.POLICY_ACTIVE
             self._control_tick_index = -1
             self._current_control_tick_index = -1
             self._current_tick_monotonic_ns = 0
@@ -365,21 +402,18 @@ def _make_rollout_client_class(base_module):
                     "policy_id": self._policy_id,
                     "initial_control_source": initial_source,
                     "initial_control_generation": generation,
+                    "initial_control_phase": self._control_phase.value,
+                    "timeline_semantics": "active_control_segments_concat",
+                    "transition_wait_recording": "excluded",
                     "episode_boundary_semantics": "S_or_F_immediately_seals_recording_before_reset",
                     "intervention_action_semantics": "mode0_absolute_robot_facing_target20",
                     "intervention_record_rate_hz": float(self.args.rate_hz),
                     "temporal_stitch_rate_hz": float(self.args.rate_hz),
-                    "temporal_stitch_clock": "monotonic_ns",
+                    "temporal_stitch_clock": "monotonic_ns_for_segment_and_transition_audit",
                     "vr_target_max_age_sec": self._vr_target_max_age_sec,
                     "vr_target_max_skew_sec": self._vr_target_max_skew_sec,
                 },
             )
-            if initial_source == "intervention":
-                self.episode_writer.start_intervention_segment(
-                    control_generation=generation,
-                    started_at_ns=time.time_ns(),
-                    started_monotonic_ns=time.monotonic_ns(),
-                )
             self.get_logger().info(
                 f"[episode] started {episode_id}; initial_source={initial_source}, generation={generation}"
             )
@@ -551,7 +585,7 @@ def _make_rollout_client_class(base_module):
                 return
             if (
                 disposition == EpisodeDisposition.ACCEPT
-                and self.episode_writer.has_intervention
+                and self.episode_writer.intervention_requested
                 and self.episode_writer.intervention_frame_count <= 0
             ):
                 self.get_logger().error(
@@ -677,6 +711,13 @@ def _make_rollout_client_class(base_module):
             ):
                 return
             raw_action, safe_action, safety_summary = self._last_step_record
+            requested_snapshot = self.bridge.requested_snapshot(now_ns=self._current_tick_monotonic_ns)
+            if (
+                requested_snapshot.mode is not None
+                and int(requested_snapshot.mode.value) == 2
+                and self._control_phase == ControlPhase.WAITING_POLICY
+            ):
+                self._set_control_phase(ControlPhase.POLICY_ACTIVE)
             if self._last_policy_publish_monotonic_ns is None:
                 self._enter_emergency_stop("policy_publish_timestamp_missing")
                 return
@@ -694,6 +735,10 @@ def _make_rollout_client_class(base_module):
                     safety=safety_summary,
                     action_chunk_index=chunk_index,
                     policy_query_id=int(self.query_count),
+                    requested_control_mode=(
+                        None if requested_snapshot.mode is None else int(requested_snapshot.mode.value)
+                    ),
+                    control_phase=self._control_phase.value,
                 )
             except Exception as error:
                 self.get_logger().error(f"[episode] policy-frame recording failed: {error}")

@@ -42,6 +42,15 @@ class ControlMode(enum.IntEnum):
     POLICY = 2
 
 
+class ControlPhase(str, enum.Enum):
+    """Runtime control/recording phase; only ACTIVE phases produce behavior frames."""
+
+    POLICY_ACTIVE = "policy_active"
+    WAITING_INTERVENTION = "waiting_intervention"
+    INTERVENTION_ACTIVE = "intervention_active"
+    WAITING_POLICY = "waiting_policy"
+
+
 @dataclasses.dataclass(frozen=True)
 class ModeTransition:
     previous: ControlMode | None

@@ -81,6 +81,7 @@ from rlinf.algorithms.offline.process.mixture_config import (  # noqa: E402
 from rlinf.algorithms.offline.process.recap_intervention import (  # noqa: E402
     build_intervention_aware_advantages,
     has_intervention_contract,
+    select_threshold_calibration_scores,
     validate_intervention_advantage_dataframe,
 )
 from rlinf.data.datasets.recap.utils import (  # noqa: E402
@@ -420,6 +421,23 @@ def _coerce_single_bool(value) -> bool:
     raise ValueError(f"Expected boolean value, got {value!r}")
 
 
+def _coerce_single_int(value) -> int:
+    if isinstance(value, np.ndarray):
+        flat = value.reshape(-1)
+        if flat.size != 1:
+            raise ValueError(f"Expected one integer value, got ndarray shape={value.shape}")
+        value = flat[0]
+    elif isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            raise ValueError(f"Expected one integer value, got sequence length={len(value)}")
+        value = value[0]
+    if isinstance(value, (bool, np.bool_)):
+        return int(bool(value))
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    raise ValueError(f"Expected integer value, got {value!r}")
+
+
 def _update_single_parquet_file(
     pq_file: Path,
     advantage_lookup: dict[tuple[int, int], int],
@@ -479,19 +497,34 @@ def _update_single_parquet_file(
             values = arr[safe_idx]
         columns_to_add[col] = values.tolist()
 
-    # The raw intervention_flag is behavior provenance, not a derived advantage
-    # label.  If it exists, it must agree with the sidecar before we write.
+    # Behavior provenance is authoritative and must never be overwritten by
+    # relabeling. Cross-check the finalized sidecar against source labels.
     if "intervention_flag" in ds.column_names:
-        raw_intervention = np.asarray(
+        raw_values = np.asarray(
             [_coerce_single_bool(v) for v in ds["intervention_flag"]], dtype=bool
         )
-        expected_intervention = np.where(
+        expected_values = np.where(
             found, labeled_arrays["intervention_flag"][safe_idx], False
         ).astype(bool)
-        if bool(np.any(raw_intervention != expected_intervention)):
-            mismatch = np.flatnonzero(raw_intervention != expected_intervention)[:5].tolist()
+        if bool(np.any(raw_values != expected_values)):
+            mismatch = np.flatnonzero(raw_values != expected_values)[:5].tolist()
             raise ValueError(
                 f"intervention_flag mismatch while embedding {pq_file}; row indices={mismatch}"
+            )
+
+    for provenance_col in ("action_source", "source_segment_index"):
+        if provenance_col not in ds.column_names:
+            continue
+        raw_values = np.asarray(
+            [_coerce_single_int(v) for v in ds[provenance_col]], dtype=np.int64
+        )
+        expected_values = np.where(
+            found, labeled_arrays[provenance_col][safe_idx], 0
+        ).astype(np.int64)
+        if bool(np.any(raw_values != expected_values)):
+            mismatch = np.flatnonzero(raw_values != expected_values)[:5].tolist()
+            raise ValueError(
+                f"{provenance_col} mismatch while embedding {pq_file}; row indices={mismatch}"
             )
 
     if include_value_columns:
@@ -529,6 +562,8 @@ def add_advantages_to_parquet_files(
         "label_threshold",
         "threshold_positive",
         "intervention_flag",
+        "action_source",
+        "source_segment_index",
         "forced_positive",
         "positive_reason",
     }
@@ -612,6 +647,7 @@ def update_mixture_config(
     global_return_min: float | None,
     global_return_max: float | None,
     intervention_audit: dict | None = None,
+    threshold_calibration_frames: int | None = None,
 ) -> None:
     """Update meta/mixture_config.yaml for the current relabeling run."""
     mixture = read_mixture_config(mixture_root)
@@ -625,7 +661,10 @@ def update_mixture_config(
     tag_stats = {
         "unified_threshold": unified_threshold,
         "positive_quantile": positive_quantile,
+        "threshold_calibration_rule": "all active-control frames",
     }
+    if threshold_calibration_frames is not None:
+        tag_stats["threshold_calibration_frames"] = int(threshold_calibration_frames)
     if advantage_tag:
         if "tags" not in mixture:
             mixture["tags"] = {}
@@ -638,19 +677,24 @@ def update_mixture_config(
         summary = {
             key: intervention_audit[key]
             for key in (
+                "policy_frames",
                 "intervention_frames",
                 "threshold_positive_frames",
                 "forced_positive_frames",
                 "forced_positive_uplift_frames",
                 "final_positive_frames",
                 "intervention_negative_frames",
+                "action_source_feature_present",
+                "source_segment_index_feature_present",
                 "temporal_sidecar_checked",
             )
             if key in intervention_audit
         }
         mixture["intervention_labeling"] = {
-            "schema": "recap_intervention_advantage_v1",
+            "schema": "recap_intervention_advantage_v3_active_control",
             "rule": "final_advantage = threshold_positive OR intervention_flag",
+            "threshold_rule": "quantile computed from all active-control frames",
+            "cfg_sampling_rule": "sample all finalized active-control frames; switch waits are absent",
             "continuous_advantage_preserved": True,
             **summary,
         }
@@ -798,7 +842,7 @@ def main() -> None:
         logger.info(f"Output tag: {output_tag}")
 
     all_advantages: list[np.ndarray] = []
-    dataset_results: list[tuple[Path, pd.DataFrame]] = []
+    dataset_results: list[tuple[Path, pd.DataFrame, dict]] = []
 
     num_workers = args.num_workers
 
@@ -823,18 +867,26 @@ def main() -> None:
                 num_workers=num_workers,
                 returns_tag=source_tag,
             )
-            all_advantages.append(df["advantage"].values)
+            threshold_scores, threshold_audit = select_threshold_calibration_scores(
+                ds_path, df, score_column="advantage"
+            )
+            all_advantages.append(threshold_scores)
             logger.info(
-                f"  {ds_path.name}: {len(df)} advantages, mean={df['advantage'].mean():.4f}"
+                f"  {ds_path.name}: {len(df)} advantages, mean={df['advantage'].mean():.4f}; "
+                f"threshold calibration={len(threshold_scores)}/{len(df)} active-control frames"
             )
         else:
             df = load_existing_advantages(ds_path, source_tag=source_tag)
-            all_advantages.append(df["advantage_continuous"].values)
+            threshold_scores, threshold_audit = select_threshold_calibration_scores(
+                ds_path, df, score_column="advantage_continuous"
+            )
+            all_advantages.append(threshold_scores)
             logger.info(
                 f"  {ds_path.name}: {len(df)} existing advantages, "
-                f"mean={df['advantage_continuous'].mean():.4f}"
+                f"mean={df['advantage_continuous'].mean():.4f}; "
+                f"threshold calibration={len(threshold_scores)}/{len(df)} active-control frames"
             )
-        dataset_results.append((ds_path, df))
+        dataset_results.append((ds_path, df, threshold_audit))
 
     combined_advantages = np.concatenate(all_advantages)
     unified_threshold = quantile_threshold(
@@ -850,13 +902,16 @@ def main() -> None:
         f"Total samples with positive advantage: {(combined_advantages >= unified_threshold).sum()}"
     )
 
-    for i, (ds_path, df) in enumerate(dataset_results):
-        pos = (all_advantages[i] >= unified_threshold).sum()
+    for i, (ds_path, df, threshold_audit) in enumerate(dataset_results):
+        pos = int((all_advantages[i] >= unified_threshold).sum())
+        eligible = len(all_advantages[i])
         logger.info(
-            f"  {ds_path.name}: {pos}/{len(df)} ({100 * pos / len(df):.1f}% positive)"
+            f"  {ds_path.name}: {pos}/{eligible} "
+            f"({100 * pos / eligible:.1f}% positive among active-control frames; "
+            f"{len(df) - eligible} excluded from calibration)"
         )
 
-    for ds_path, df in tqdm(dataset_results, desc="Writing results"):
+    for ds_path, df, threshold_audit in tqdm(dataset_results, desc="Writing results"):
         if args.output_dir:
             out_ds = args.output_dir.resolve() / ds_path.name
             out_ds.mkdir(parents=True, exist_ok=True)
@@ -916,7 +971,7 @@ def main() -> None:
             else "advantage_intervention_audit.json"
         )
         audit_payload = {
-            "schema": "recap_intervention_advantage_audit_v1",
+            "schema": "recap_intervention_advantage_audit_v3_active_control",
             "dataset_path": str(ds_path),
             "advantage_file": adv_filename,
             **intervention_audit,
@@ -952,6 +1007,7 @@ def main() -> None:
             global_return_min=global_return_min,
             global_return_max=global_return_max,
             intervention_audit=intervention_audit,
+            threshold_calibration_frames=int(len(combined_advantages)),
         )
 
     logger.info("Recompute advantages complete.")

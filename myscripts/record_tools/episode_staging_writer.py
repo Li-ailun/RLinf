@@ -4,12 +4,12 @@
 
 """Crash-recoverable staging writer for R1 Pro RECAP mixed episodes.
 
-The writer intentionally keeps POLICY frames and intervention frames in their
-own append-only files, but also writes one authoritative ``timeline.jsonl``.
-The timeline is the stitch contract: every behavior frame is assigned one
-control tick, one monotonic timestamp, one controller generation, and one
-source-file reference.  Formal conversion must validate this timeline before
-constructing the exact 15 Hz LeRobot episode.
+The writer keeps POLICY and intervention frames in separate append-only files and
+writes one authoritative ``timeline.jsonl``.  Controller-switch waiting intervals
+are deliberately not recorded.  The timeline therefore indexes only active
+15 Hz behavior samples; conversion concatenates those active-control segments
+onto the final logical 15 Hz LeRobot timeline while retaining raw monotonic time
+for transition-gap audits.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import numpy as np
 
 CAMERA_NAMES = ("cam_high", "cam_left_wrist", "cam_right_wrist")
 _EPISODE_RE = re.compile(r"episode(\d+)$")
-TIMELINE_SCHEMA = "recap_r1pro_behavior_timeline_v1"
+TIMELINE_SCHEMA = "recap_r1pro_active_control_timeline_v2"
 
 
 def ensure_round_manifest(root: Path | str, *, round_id: int, policy_id: str, prompt: str) -> Path:
@@ -99,6 +99,7 @@ class EpisodeStagingWriter:
         self._frames_file = None
         self._timeline_file = None
         self._frame_count = 0
+        self._intervention_requested = False
         self._timeline_count = 0
         self._last_timeline_control_tick: int | None = None
         self._last_timeline_monotonic_ns: int | None = None
@@ -116,6 +117,10 @@ class EpisodeStagingWriter:
     @property
     def frame_count(self) -> int:
         return self._frame_count
+
+    @property
+    def intervention_requested(self) -> bool:
+        return self._intervention_requested
 
     @property
     def timeline_frame_count(self) -> int:
@@ -156,6 +161,7 @@ class EpisodeStagingWriter:
         self.episode_id = episode_id
         self.episode_dir = episode_dir
         self._frame_count = 0
+        self._intervention_requested = False
         self._timeline_count = 0
         self._last_timeline_control_tick = None
         self._last_timeline_monotonic_ns = None
@@ -189,6 +195,8 @@ class EpisodeStagingWriter:
         safety: str,
         action_chunk_index: int,
         policy_query_id: int,
+        requested_control_mode: int | None = None,
+        control_phase: str = "policy_active",
     ) -> int:
         """Append one POLICY frame and atomically index it in the behavior timeline."""
         self._require_recording_open()
@@ -212,7 +220,10 @@ class EpisodeStagingWriter:
             "policy_query_id": int(policy_query_id),
             "policy_publish_monotonic_ns": int(policy_publish_monotonic_ns),
             "control_source": "policy",
+            "action_source": 0,
             "intervention_flag": False,
+            "requested_control_mode": requested_control_mode,
+            "control_phase": str(control_phase),
         }
         self._write_jsonl(self._frames_file, record)
         self._append_timeline(
@@ -226,9 +237,15 @@ class EpisodeStagingWriter:
             source_frame_index=frame_index,
             action_timestamp_ns=policy_publish_monotonic_ns,
             intervention_segment_index=None,
+            requested_control_mode=requested_control_mode,
+            control_phase=control_phase,
         )
         self._frame_count += 1
         return frame_index
+
+    def note_intervention_request(self) -> None:
+        self._require_recording_open()
+        self._intervention_requested = True
 
     def start_intervention_segment(
         self,
@@ -244,6 +261,7 @@ class EpisodeStagingWriter:
                 return int(self._active_intervention["segment_index"])
             self.end_intervention_segment(reason="control_generation_changed")
 
+        self._intervention_requested = True
         self._has_intervention = True
         segment_index = len(self._intervention_segments)
         segment_dir = self.episode_dir / "interventions" / f"segment_{segment_index:03d}"
@@ -280,6 +298,8 @@ class EpisodeStagingWriter:
         control_tick_index: int,
         control_generation: int,
         intervention_action_timestamp_ns: int,
+        requested_control_mode: int | None = 0,
+        control_phase: str = "intervention_active",
     ) -> int:
         """Append one intervention frame and index it on the same behavior timeline."""
         self._require_recording_open()
@@ -304,7 +324,10 @@ class EpisodeStagingWriter:
             "state20": state.tolist(),
             "intervention_action20": intervention_action.tolist(),
             "control_source": "intervention",
+            "action_source": 1,
             "intervention_flag": True,
+            "requested_control_mode": requested_control_mode,
+            "control_phase": str(control_phase),
             "intervention_segment_index": segment_index,
             "intervention_action_timestamp_ns": int(intervention_action_timestamp_ns),
         }
@@ -320,6 +343,8 @@ class EpisodeStagingWriter:
             source_frame_index=frame_index,
             action_timestamp_ns=intervention_action_timestamp_ns,
             intervention_segment_index=segment_index,
+            requested_control_mode=requested_control_mode,
+            control_phase=control_phase,
         )
         self._active_intervention["frame_count"] = frame_index + 1
         return frame_index
@@ -410,6 +435,11 @@ class EpisodeStagingWriter:
             raise RuntimeError(
                 f"Outcome changed after episode pause: recorded={recorded_outcome!r}, finalize={normalized_outcome!r}"
             )
+        if self._intervention_requested and not self._has_intervention:
+            raise RuntimeError(
+                "Intervention was requested but no strict intervention_action frame was recorded; "
+                "this attempt must be discarded."
+            )
         if self._has_intervention:
             category = "correction"
             destination_root = self.accepted_root / "correction" / normalized_outcome
@@ -458,6 +488,8 @@ class EpisodeStagingWriter:
         source_frame_index: int,
         action_timestamp_ns: int,
         intervention_segment_index: int | None,
+        requested_control_mode: int | None,
+        control_phase: str,
     ) -> None:
         if self._timeline_file is None:
             raise RuntimeError("Timeline is not open")
@@ -465,9 +497,9 @@ class EpisodeStagingWriter:
         mono = int(monotonic_timestamp_ns)
         if tick < 0 or mono < 0:
             raise ValueError("control_tick_index and monotonic_timestamp_ns must be non-negative")
-        if self._last_timeline_control_tick is not None and tick <= self._last_timeline_control_tick:
+        if self._last_timeline_control_tick is not None and tick != self._last_timeline_control_tick + 1:
             raise RuntimeError(
-                f"Non-increasing behavior control tick: {tick} <= {self._last_timeline_control_tick}"
+                f"Non-contiguous logical behavior tick: previous={self._last_timeline_control_tick}, current={tick}"
             )
         if self._last_timeline_monotonic_ns is not None and mono <= self._last_timeline_monotonic_ns:
             raise RuntimeError(
@@ -480,7 +512,10 @@ class EpisodeStagingWriter:
             "timestamp_ns": int(timestamp_ns),
             "control_generation": int(control_generation),
             "control_source": str(control_source),
+            "action_source": 1 if bool(intervention_flag) else 0,
             "intervention_flag": bool(intervention_flag),
+            "requested_control_mode": requested_control_mode,
+            "control_phase": str(control_phase),
             "source_file": str(source_file),
             "source_frame_index": int(source_frame_index),
             "action_timestamp_ns": int(action_timestamp_ns),
@@ -524,6 +559,7 @@ class EpisodeStagingWriter:
             "category": category,
             "outcome": outcome,
             "is_success": True if outcome == "success" else False if outcome == "failure" else None,
+            "intervention_requested": bool(self._intervention_requested),
             "has_intervention": bool(self._has_intervention),
             "policy_frame_count": int(self._frame_count),
             "intervention_frame_count": int(total_intervention_frames),
@@ -537,8 +573,11 @@ class EpisodeStagingWriter:
                 "validation_clock": "monotonic_timestamp_ns",
                 "wall_clock_field": "timestamp_ns",
                 "formal_output_rate_hz": float(self._manifest.get("metadata", {}).get("rate_hz", 15.0)),
+                "timeline_semantics": "active_control_segments_concat",
+                "transition_wait_recording": "excluded",
                 "require_unique_source_reference": True,
                 "require_contiguous_control_ticks": True,
+                "require_15hz_within_each_control_source_segment": True,
             },
         }
         manifest_path = self.episode_dir / "manifest.json"
@@ -625,6 +664,7 @@ class EpisodeStagingWriter:
         self._frames_file = None
         self._timeline_file = None
         self._frame_count = 0
+        self._intervention_requested = False
         self._timeline_count = 0
         self._last_timeline_control_tick = None
         self._last_timeline_monotonic_ns = None

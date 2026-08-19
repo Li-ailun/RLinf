@@ -4,11 +4,10 @@
 
 """RECAP intervention-aware advantage labels and integrity checks.
 
-The continuous advantage remains the value model's estimate.  Expert
-intervention frames only override the *binary* improvement indicator used by
-advantage-conditioned policy training.  This keeps diagnostics honest while
-ensuring that an intervention action can never be consumed as a negative CFG
-sample.
+The continuous advantage remains the value model estimate.  Human intervention
+frames only force the binary improvement indicator positive.  The active-control
+collector stores no controller-switch waiting frames, so every finalized LeRobot
+frame is a normal POLICY or intervention action-supervision sample.
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ _KEY_COLUMNS = ["episode_index", "frame_index"]
 
 
 def _coerce_single_bool(value: Any) -> bool:
-    """Convert scalar/shape-(1,) parquet values to one strict bool."""
     if isinstance(value, np.ndarray):
         flat = value.reshape(-1)
         if flat.size != 1:
@@ -37,12 +35,28 @@ def _coerce_single_bool(value: Any) -> bool:
         if len(value) != 1:
             raise ValueError(f"Expected one boolean value, got sequence length={len(value)}")
         value = value[0]
-
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
     if isinstance(value, (int, np.integer)) and int(value) in (0, 1):
         return bool(value)
-    raise ValueError(f"Expected boolean intervention_flag, got {value!r}")
+    raise ValueError(f"Expected boolean value, got {value!r}")
+
+
+def _coerce_single_int(value: Any) -> int:
+    if isinstance(value, np.ndarray):
+        flat = value.reshape(-1)
+        if flat.size != 1:
+            raise ValueError(f"Expected one integer value, got ndarray shape={value.shape}")
+        value = flat[0]
+    elif isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            raise ValueError(f"Expected one integer value, got sequence length={len(value)}")
+        value = value[0]
+    if isinstance(value, (bool, np.bool_)):
+        return int(bool(value))
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    raise ValueError(f"Expected integer value, got {value!r}")
 
 
 def _dataset_parquet_files(dataset_path: Path) -> list[Path]:
@@ -56,13 +70,10 @@ def _dataset_parquet_files(dataset_path: Path) -> list[Path]:
 
 
 def has_intervention_contract(dataset_path: Path) -> bool:
-    """Return True when the LeRobot dataset exposes ``intervention_flag``."""
     files = _dataset_parquet_files(Path(dataset_path))
     presence = ["intervention_flag" in set(pq.read_schema(str(path)).names) for path in files]
     if any(presence) and not all(presence):
-        raise ValueError(
-            f"Inconsistent intervention_flag feature across parquet shards in {dataset_path}"
-        )
+        raise ValueError(f"Inconsistent intervention_flag feature across parquet shards in {dataset_path}")
     return bool(presence[0])
 
 
@@ -77,65 +88,90 @@ def _validate_unique_keys(df: pd.DataFrame, *, where: str) -> None:
 
 
 def load_intervention_labels(dataset_path: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Load authoritative per-frame intervention labels and cross-check audit metadata.
-
-    For datasets without the intervention feature, a matching all-False table is
-    returned so generic RECAP datasets retain their historical threshold-only
-    behavior.  R1 Pro converted datasets are checked against provenance and the
-    strict temporal-stitch sidecar when those files are present.
-    """
+    """Load intervention provenance and cross-check action-source/temporal metadata."""
     dataset_path = Path(dataset_path)
     parquet_files = _dataset_parquet_files(dataset_path)
+    schemas = [set(pq.read_schema(str(path)).names) for path in parquet_files]
 
-    presence = ["intervention_flag" in set(pq.read_schema(str(path)).names) for path in parquet_files]
-    if any(presence) and not all(presence):
-        raise ValueError(
-            f"Inconsistent intervention_flag feature across parquet shards in {dataset_path}"
-        )
-    feature_present = bool(presence[0])
+    def _feature_present(name: str) -> bool:
+        presence = [name in schema for schema in schemas]
+        if any(presence) and not all(presence):
+            raise ValueError(f"Inconsistent {name} feature across parquet shards in {dataset_path}")
+        return bool(presence[0])
 
-    frames: list[pd.DataFrame] = []
-    columns = [*_KEY_COLUMNS, "intervention_flag"] if feature_present else list(_KEY_COLUMNS)
-    for path in parquet_files:
-        part = pd.read_parquet(path, columns=columns)
-        frames.append(part)
-    labels = pd.concat(frames, ignore_index=True)
+    intervention_present = _feature_present("intervention_flag")
+    action_source_present = _feature_present("action_source")
+    source_segment_present = _feature_present("source_segment_index")
+    columns = list(_KEY_COLUMNS)
+    for name, present in (
+        ("intervention_flag", intervention_present),
+        ("action_source", action_source_present),
+        ("source_segment_index", source_segment_present),
+    ):
+        if present:
+            columns.append(name)
+
+    labels = pd.concat(
+        [pd.read_parquet(path, columns=columns) for path in parquet_files],
+        ignore_index=True,
+    )
     _validate_unique_keys(labels, where=f"{dataset_path}/data")
-
     labels["episode_index"] = labels["episode_index"].astype(np.int64)
     labels["frame_index"] = labels["frame_index"].astype(np.int64)
-    if feature_present:
+    if intervention_present:
         labels["intervention_flag"] = labels["intervention_flag"].map(_coerce_single_bool).astype(bool)
     else:
         labels["intervention_flag"] = False
+
+    if action_source_present:
+        labels["action_source"] = labels["action_source"].map(_coerce_single_int).astype(np.int64)
+        invalid_source = ~labels["action_source"].isin([0, 1])
+        if bool(invalid_source.any()):
+            raise ValueError(f"action_source must be 0/1 in {dataset_path}")
+        if bool(((labels["action_source"] == 1) != labels["intervention_flag"]).any()):
+            raise ValueError(f"action_source must equal intervention_flag (0=policy, 1=VR) in {dataset_path}")
+    else:
+        labels["action_source"] = labels["intervention_flag"].astype(np.int64)
+
+    if source_segment_present:
+        labels["source_segment_index"] = (
+            labels["source_segment_index"].map(_coerce_single_int).astype(np.int64)
+        )
+        if bool((labels["source_segment_index"] < 0).any()):
+            raise ValueError(f"Negative source_segment_index in {dataset_path}")
+    else:
+        labels["source_segment_index"] = 0
+
     labels = labels.sort_values(_KEY_COLUMNS).reset_index(drop=True)
 
     provenance_path = dataset_path / "meta" / "recap_provenance.json"
-    provenance_expected: int | None = None
     provenance: dict[str, Any] = {}
+    provenance_expected_intervention: int | None = None
     if provenance_path.is_file():
         provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
         is_r1pro_recap = (
             int(provenance.get("fps", -1)) == 15
-            and provenance.get("intervention_action_semantics")
-            == "absolute_robot_facing_target20"
+            and provenance.get("intervention_action_semantics") == "absolute_robot_facing_target20"
         )
-        if is_r1pro_recap and not feature_present:
-            raise ValueError(
-                f"Formal R1 Pro RECAP dataset {dataset_path} is missing intervention_flag"
-            )
+        if is_r1pro_recap and not intervention_present:
+            raise ValueError(f"Formal R1 Pro RECAP dataset {dataset_path} is missing intervention_flag")
         if provenance.get("frames") is not None and int(provenance["frames"]) != len(labels):
             raise ValueError(
                 f"recap_provenance frame count mismatch for {dataset_path}: "
                 f"provenance={provenance['frames']}, data={len(labels)}"
             )
         if provenance.get("intervention_frames") is not None:
-            provenance_expected = int(provenance["intervention_frames"])
+            provenance_expected_intervention = int(provenance["intervention_frames"])
             actual = int(labels["intervention_flag"].sum())
-            if provenance_expected != actual:
+            if provenance_expected_intervention != actual:
                 raise ValueError(
                     f"recap_provenance intervention_frames mismatch for {dataset_path}: "
-                    f"provenance={provenance_expected}, data={actual}"
+                    f"provenance={provenance_expected_intervention}, data={actual}"
+                )
+        if provenance.get("timeline_semantics") == "active_control_segments_concat":
+            if not action_source_present or not source_segment_present:
+                raise ValueError(
+                    f"Active-control R1 Pro dataset {dataset_path} must include action_source and source_segment_index"
                 )
 
     temporal_name = provenance.get("temporal_stitch_sidecar", "recap_temporal_stitch.jsonl")
@@ -146,6 +182,7 @@ def load_intervention_labels(dataset_path: Path) -> tuple[pd.DataFrame, dict[str
         and not temporal_path.is_file()
     ):
         raise ValueError(f"Formal R1 Pro RECAP dataset missing temporal stitch sidecar: {temporal_path}")
+
     temporal_checked = False
     if temporal_path.is_file():
         rows = []
@@ -162,23 +199,32 @@ def load_intervention_labels(dataset_path: Path) -> tuple[pd.DataFrame, dict[str
         _validate_unique_keys(temporal, where=str(temporal_path))
         if len(temporal) != len(labels):
             raise ValueError(
-                f"Temporal stitch cardinality mismatch for {dataset_path}: "
-                f"sidecar={len(temporal)}, data={len(labels)}"
+                f"Temporal stitch cardinality mismatch for {dataset_path}: sidecar={len(temporal)}, data={len(labels)}"
             )
         temporal["episode_index"] = temporal["episode_index"].astype(np.int64)
         temporal["frame_index"] = temporal["frame_index"].astype(np.int64)
         temporal["intervention_flag"] = temporal["intervention_flag"].map(_coerce_single_bool).astype(bool)
-        bad_source = temporal[
-            ((temporal["control_source"] == "intervention") != temporal["intervention_flag"])
-            | (~temporal["control_source"].isin(["policy", "intervention"]))
-        ]
-        if not bad_source.empty:
+        source = temporal["control_source"].astype(str)
+        bad_source = (~source.isin(["policy", "intervention"])) | (
+            (source == "intervention") != temporal["intervention_flag"]
+        )
+        if bool(bad_source.any()):
             raise ValueError(
-                f"control_source/intervention_flag mismatch in {temporal_path}: "
-                f"{bad_source.head(5)[[*_KEY_COLUMNS, 'control_source', 'intervention_flag']].to_dict('records')}"
+                f"Behavior provenance mismatch in {temporal_path}: "
+                f"{temporal.loc[bad_source, [*_KEY_COLUMNS, 'control_source', 'intervention_flag']].head(5).to_dict('records')}"
             )
+        if "action_source" in temporal.columns:
+            temporal["action_source"] = temporal["action_source"].map(_coerce_single_int).astype(np.int64)
+        else:
+            temporal["action_source"] = temporal["intervention_flag"].astype(np.int64)
+        if "source_segment_index" in temporal.columns:
+            temporal["source_segment_index"] = temporal["source_segment_index"].map(_coerce_single_int).astype(np.int64)
+        else:
+            temporal["source_segment_index"] = 0
+
+        compare_cols = ["intervention_flag", "action_source", "source_segment_index"]
         merged = labels.merge(
-            temporal[[*_KEY_COLUMNS, "intervention_flag"]],
+            temporal[[*_KEY_COLUMNS, *compare_cols]],
             on=_KEY_COLUMNS,
             how="outer",
             validate="one_to_one",
@@ -187,23 +233,54 @@ def load_intervention_labels(dataset_path: Path) -> tuple[pd.DataFrame, dict[str
         )
         if not bool((merged["_merge"] == "both").all()):
             raise ValueError(f"Temporal stitch key set does not match dataset frames: {dataset_path}")
-        mismatch = merged["intervention_flag_data"] != merged["intervention_flag_temporal"]
-        if bool(mismatch.any()):
-            raise ValueError(
-                f"Temporal stitch intervention_flag differs from data parquet in {dataset_path}: "
-                f"{merged.loc[mismatch, _KEY_COLUMNS].head(5).to_dict('records')}"
-            )
+        for col in compare_cols:
+            mismatch = merged[f"{col}_data"] != merged[f"{col}_temporal"]
+            if bool(mismatch.any()):
+                raise ValueError(
+                    f"Temporal stitch {col} differs from data parquet in {dataset_path}: "
+                    f"{merged.loc[mismatch, _KEY_COLUMNS].head(5).to_dict('records')}"
+                )
         temporal_checked = True
 
+    intervention_frames = int(labels["intervention_flag"].sum())
     audit = {
         "frames": int(len(labels)),
-        "intervention_frames": int(labels["intervention_flag"].sum()),
-        "policy_frames": int((~labels["intervention_flag"]).sum()),
-        "intervention_feature_present": bool(feature_present),
+        "policy_frames": int(len(labels) - intervention_frames),
+        "intervention_frames": intervention_frames,
+        "intervention_feature_present": bool(intervention_present),
+        "action_source_feature_present": bool(action_source_present),
+        "source_segment_index_feature_present": bool(source_segment_present),
         "temporal_sidecar_checked": bool(temporal_checked),
-        "provenance_intervention_frames": provenance_expected,
+        "provenance_intervention_frames": provenance_expected_intervention,
     }
     return labels, audit
+
+
+def select_threshold_calibration_scores(
+    dataset_path: Path,
+    advantages_df: pd.DataFrame,
+    *,
+    score_column: str,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Return continuous scores for every active-control frame.
+
+    Switch-wait frames are absent from the finalized dataset, so no additional
+    controller-switch eligibility mask is needed.
+    """
+    if score_column not in advantages_df.columns:
+        raise ValueError(f"advantages dataframe missing {score_column!r}")
+    _validate_unique_keys(advantages_df, where="advantages dataframe")
+    labels, audit = load_intervention_labels(Path(dataset_path))
+    scores = advantages_df[[*_KEY_COLUMNS, score_column]].copy()
+    merged = scores.merge(labels[_KEY_COLUMNS], on=_KEY_COLUMNS, how="outer", validate="one_to_one", indicator=True)
+    if len(merged) != len(labels) or not bool((merged["_merge"] == "both").all()):
+        raise ValueError(f"Threshold-calibration advantage/data key set mismatch for {dataset_path}")
+    values = scores[score_column].to_numpy(dtype=np.float64)
+    if values.ndim != 1 or not np.all(np.isfinite(values)):
+        raise ValueError("Threshold-calibration scores must be finite and one-dimensional")
+    if values.size == 0:
+        raise ValueError(f"No threshold-calibration frames in {dataset_path}")
+    return values, {**audit, "threshold_calibration_frames": int(values.size), "threshold_excluded_frames": 0}
 
 
 def build_intervention_aware_advantages(
@@ -213,25 +290,20 @@ def build_intervention_aware_advantages(
     *,
     dataset_type: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Build the final RECAP boolean indicator without altering continuous advantage."""
+    """Build final RECAP binary labels while preserving continuous advantage."""
     save_df = advantages_df.copy()
     _validate_unique_keys(save_df, where="advantages dataframe")
-
     if "advantage_continuous" not in save_df.columns:
         if "advantage" not in save_df.columns:
             raise ValueError("advantages dataframe needs advantage or advantage_continuous")
         save_df.rename(columns={"advantage": "advantage_continuous"}, inplace=True)
     elif "advantage" in save_df.columns:
-        # Continuous recomputation can arrive with a stale previous bool column.
         save_df.drop(columns=["advantage"], inplace=True)
 
     continuous = save_df["advantage_continuous"].to_numpy(dtype=np.float64)
     if continuous.ndim != 1 or not np.all(np.isfinite(continuous)):
         raise ValueError("advantage_continuous must be a finite 1-D array")
 
-    threshold_positive = np.asarray(
-        apply_boolean_label(continuous, float(threshold), inclusive=True), dtype=bool
-    )
     labels, label_audit = load_intervention_labels(Path(dataset_path))
     merged = save_df.merge(labels, on=_KEY_COLUMNS, how="outer", validate="one_to_one", indicator=True)
     if len(merged) != len(save_df) or not bool((merged["_merge"] == "both").all()):
@@ -243,28 +315,21 @@ def build_intervention_aware_advantages(
         )
     merged.drop(columns=["_merge"], inplace=True)
 
-    # Restore original advantage order after the key-based integrity merge.
     order = save_df[_KEY_COLUMNS].copy()
     order["_row_order"] = np.arange(len(order), dtype=np.int64)
     merged = order.merge(merged, on=_KEY_COLUMNS, how="left", validate="one_to_one").sort_values("_row_order")
     merged.drop(columns=["_row_order"], inplace=True)
     merged.reset_index(drop=True, inplace=True)
 
-    # Recompute threshold labels in restored order (continuous values follow the merge).
     continuous = merged["advantage_continuous"].to_numpy(dtype=np.float64)
-    threshold_positive = np.asarray(
-        apply_boolean_label(continuous, float(threshold), inclusive=True), dtype=bool
-    )
+    threshold_positive = np.asarray(apply_boolean_label(continuous, float(threshold), inclusive=True), dtype=bool)
     forced_positive = merged["intervention_flag"].to_numpy(dtype=bool)
-
     is_sft = (dataset_type or "").lower() == "sft"
-    if is_sft:
-        final_positive = np.ones(len(merged), dtype=bool)
-    else:
-        final_positive = np.asarray(
-            apply_forced_positive_override(threshold_positive, forced_positive), dtype=bool
-        )
-
+    final_positive = (
+        np.ones(len(merged), dtype=bool)
+        if is_sft
+        else np.asarray(apply_forced_positive_override(threshold_positive, forced_positive), dtype=bool)
+    )
     if bool(np.any(forced_positive & ~final_positive)):
         raise AssertionError("An intervention frame became negative after forced-positive override")
 
@@ -272,7 +337,6 @@ def build_intervention_aware_advantages(
     merged["threshold_positive"] = threshold_positive
     merged["forced_positive"] = forced_positive
     merged["advantage"] = final_positive
-
     if is_sft:
         merged["positive_reason"] = np.where(forced_positive, "sft+intervention", "sft")
     else:
@@ -323,9 +387,17 @@ def validate_intervention_advantage_dataframe(
     left = advantages_df.copy()
     for col in ("threshold_positive", "intervention_flag", "forced_positive", "advantage"):
         left[col] = left[col].map(_coerce_single_bool).astype(bool)
+    if "action_source" in left.columns:
+        left["action_source"] = left["action_source"].map(_coerce_single_int).astype(np.int64)
+    if "source_segment_index" in left.columns:
+        left["source_segment_index"] = left["source_segment_index"].map(_coerce_single_int).astype(np.int64)
 
+    compare_cols = ["intervention_flag"]
+    for optional in ("action_source", "source_segment_index"):
+        if optional in left.columns:
+            compare_cols.append(optional)
     merged = left.merge(
-        labels,
+        labels[[*_KEY_COLUMNS, *compare_cols]],
         on=_KEY_COLUMNS,
         how="outer",
         validate="one_to_one",
@@ -334,8 +406,9 @@ def validate_intervention_advantage_dataframe(
     )
     if len(merged) != len(labels) or not bool((merged["_merge"] == "both").all()):
         raise ValueError("Saved advantage sidecar key set does not exactly match dataset")
-    if bool((merged["intervention_flag_sidecar"] != merged["intervention_flag_data"]).any()):
-        raise ValueError("Saved advantage intervention_flag differs from dataset")
+    for col in compare_cols:
+        if bool((merged[f"{col}_sidecar"] != merged[f"{col}_data"]).any()):
+            raise ValueError(f"Saved advantage {col} differs from dataset")
     if bool((merged["forced_positive"] != merged["intervention_flag_data"]).any()):
         raise ValueError("forced_positive must exactly equal intervention_flag")
     if bool((merged["intervention_flag_data"] & ~merged["advantage"]).any()):
@@ -344,8 +417,8 @@ def validate_intervention_advantage_dataframe(
     thresholds = merged["label_threshold"].to_numpy(dtype=np.float64)
     if not np.all(np.isfinite(thresholds)) or not np.all(thresholds == thresholds[0]):
         raise ValueError("label_threshold must be one finite constant for the entire sidecar")
-    continuous_for_threshold = merged["advantage_continuous"].to_numpy(dtype=np.float64)
-    recomputed_threshold_positive = continuous_for_threshold >= float(thresholds[0])
+    continuous = merged["advantage_continuous"].to_numpy(dtype=np.float64)
+    recomputed_threshold_positive = continuous >= float(thresholds[0])
     if bool(np.any(recomputed_threshold_positive != merged["threshold_positive"].to_numpy(dtype=bool))):
         raise ValueError("threshold_positive is inconsistent with advantage_continuous/label_threshold")
 
@@ -377,8 +450,6 @@ def validate_intervention_advantage_dataframe(
         expected_reason[threshold_positive & intervention] = "threshold+intervention"
     if bool(np.any(expected_reason != merged["positive_reason"].astype(str).to_numpy())):
         raise ValueError("positive_reason is inconsistent with final RECAP labels")
-
-    continuous = merged["advantage_continuous"].to_numpy(dtype=np.float64)
     if not np.all(np.isfinite(continuous)):
         raise ValueError("Non-finite advantage_continuous in saved sidecar")
 
@@ -395,5 +466,6 @@ __all__ = [
     "build_intervention_aware_advantages",
     "has_intervention_contract",
     "load_intervention_labels",
+    "select_threshold_calibration_scores",
     "validate_intervention_advantage_dataframe",
 ]

@@ -3,13 +3,14 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 
-"""Strictly stitch accepted R1 Pro RECAP episodes onto an exact 15 Hz LeRobot timeline.
+"""Concatenate active 15 Hz POLICY/intervention segments into a LeRobot trajectory.
 
-Raw POLICY and intervention frames are intentionally stored separately.  The
-append-only ``timeline.jsonl`` written during collection is authoritative.  A
-formal conversion succeeds only when every raw behavior frame is referenced
-exactly once and the merged behavior stream passes control-tick, monotonic-time,
-controller-generation, source-transition, and action-timestamp checks.
+Raw POLICY and intervention frames are stored separately.  Controller-switch
+waiting intervals are intentionally not recorded.  The append-only
+``timeline.jsonl`` is authoritative for active behavior order: logical control
+ticks must be contiguous, each same-controller segment must remain 15 Hz, and
+real POLICY<->intervention wall-clock gaps are retained only as audit metadata.
+The final LeRobot timestamp is reprojected to ``frame_index / fps``.
 """
 
 from __future__ import annotations
@@ -37,7 +38,8 @@ STATE_NAMES = [
     *(f"torso_j{i}" for i in range(4)),
 ]
 ACTION_NAMES = [f"target_{name}" for name in STATE_NAMES]
-TIMELINE_SCHEMA = "recap_r1pro_behavior_timeline_v1"
+TIMELINE_SCHEMA = "recap_r1pro_active_control_timeline_v2"
+LEGACY_TIMELINE_SCHEMA = "recap_r1pro_behavior_timeline_v1"
 
 
 def parse_args() -> argparse.Namespace:
@@ -133,23 +135,72 @@ def _source_key(source_file: str, source_frame_index: int) -> tuple[str, int]:
     return (str(Path(source_file).as_posix()), int(source_frame_index))
 
 
+def _strict_bool_field(
+    record: dict, key: str, *, default: bool | None = None, where: str
+) -> bool:
+    if key not in record:
+        if default is None:
+            raise ValueError(f"Missing {key} at {where}")
+        return bool(default)
+    value = record[key]
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)) and int(value) in (0, 1):
+        return bool(value)
+    raise ValueError(f"Expected boolean {key} at {where}, got {value!r}")
+
+
+def _validate_source_labels(record: dict, source: str, *, where: str) -> tuple[bool, int]:
+    """Validate the two active-control training sources: POLICY=0, intervention=1."""
+    if source not in {"policy", "intervention"}:
+        raise ValueError(f"Unknown control_source={source!r} at {where}; expected policy/intervention")
+    if str(record.get("control_source", "")) != source:
+        raise ValueError(f"control_source mismatch at {where}: expected {source!r}")
+    intervention_flag = _strict_bool_field(
+        record, "intervention_flag", default=(source == "intervention"), where=where
+    )
+    if intervention_flag != (source == "intervention"):
+        raise ValueError(f"control_source/intervention_flag mismatch at {where}")
+    expected_action_source = 1 if source == "intervention" else 0
+    raw_action_source = record.get("action_source", expected_action_source)
+    if isinstance(raw_action_source, (list, tuple, np.ndarray)):
+        values = np.asarray(raw_action_source).reshape(-1)
+        if values.size != 1:
+            raise ValueError(f"action_source must contain one value at {where}")
+        raw_action_source = values[0]
+    action_source = int(raw_action_source)
+    if action_source != expected_action_source:
+        raise ValueError(
+            f"control_source/action_source mismatch at {where}: source={source}, action_source={action_source}"
+        )
+    return intervention_flag, action_source
+
 def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str, int], dict], set[tuple[str, int]]]:
-    """Load every POLICY/intervention source frame and return one reference map."""
+    """Load every active POLICY/intervention source frame into one reference map."""
     sources: dict[tuple[str, int], dict] = {}
     all_refs: set[tuple[str, int]] = set()
+
+    # v7 handoff frames are intentionally not part of the new active-control contract.
+    legacy_handoff_frames = _load_jsonl(episode_dir / "handoffs" / "frames.jsonl")
+    declared_handoff = int(manifest.get("handoff_frame_count", len(legacy_handoff_frames)))
+    if declared_handoff or legacy_handoff_frames:
+        raise ValueError(
+            f"Legacy handoff frames are not accepted by active-control concatenation: {episode_dir}. "
+            "Re-record the correction episode with the pause-and-concatenate collector."
+        )
 
     policy_frames = _load_jsonl(episode_dir / "frames.jsonl")
     expected_policy_count = int(manifest.get("policy_frame_count", len(policy_frames)))
     if len(policy_frames) != expected_policy_count:
         raise ValueError(f"Policy frame count mismatch: {episode_dir}")
     for expected_index, frame in enumerate(policy_frames):
+        where = f"{episode_dir}:policy:{expected_index}"
         if int(frame.get("frame_index", -1)) != expected_index:
             raise ValueError(f"Non-contiguous policy frame indices: {episode_dir}")
-        _validate_vector20(frame, "state20", where=f"{episode_dir}:policy:{expected_index}")
-        action = _validate_vector20(frame, "action20", where=f"{episode_dir}:policy:{expected_index}")
-        _validate_images(frame, episode_dir, where=f"{episode_dir}:policy:{expected_index}")
-        if frame.get("control_source") != "policy" or bool(frame.get("intervention_flag", False)):
-            raise ValueError(f"Invalid POLICY source labels at {episode_dir}:policy:{expected_index}")
+        _validate_source_labels(frame, "policy", where=where)
+        _validate_vector20(frame, "state20", where=where)
+        action = _validate_vector20(frame, "action20", where=where)
+        _validate_images(frame, episode_dir, where=where)
         key = _source_key("frames.jsonl", expected_index)
         if key in sources:
             raise ValueError(f"Duplicate source reference: {key}")
@@ -177,9 +228,9 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
     segment_indices = [int(segment.get("segment_index", -1)) for segment in segments]
     if segment_indices != list(range(len(segments))):
         raise ValueError(
-            f"Intervention segment indices must be contiguous 0..N-1 in {episode_dir}: "
-            f"{segment_indices}"
+            f"Intervention segment indices must be contiguous 0..N-1 in {episode_dir}: {segment_indices}"
         )
+
     for segment_meta in segments:
         relative_path = segment_meta.get("relative_path")
         if not relative_path:
@@ -195,21 +246,17 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
         expected_generation = int(segment_meta.get("control_generation", -1))
         expected_segment_index = int(segment_meta.get("segment_index", -1))
         for expected_index, frame in enumerate(frames):
+            where = f"{segment_dir}:{expected_index}"
             if int(frame.get("frame_index", -1)) != expected_index:
                 raise ValueError(f"Non-contiguous intervention frame indices: {segment_dir}")
-            if frame.get("control_source") != "intervention" or frame.get("intervention_flag") is not True:
-                raise ValueError(f"Invalid intervention source labels at {segment_dir}:{expected_index}")
+            _validate_source_labels(frame, "intervention", where=where)
             if int(frame.get("control_generation", -1)) != expected_generation:
                 raise ValueError(f"Intervention generation mismatch at {segment_dir}:{expected_index}")
             if int(frame.get("intervention_segment_index", -1)) != expected_segment_index:
                 raise ValueError(f"Intervention segment label mismatch at {segment_dir}:{expected_index}")
-            _validate_vector20(frame, "state20", where=f"{segment_dir}:{expected_index}")
-            intervention_action = _validate_vector20(
-                frame,
-                "intervention_action20",
-                where=f"{segment_dir}:{expected_index}",
-            )
-            _validate_images(frame, segment_dir, where=f"{segment_dir}:{expected_index}")
+            _validate_vector20(frame, "state20", where=where)
+            intervention_action = _validate_vector20(frame, "intervention_action20", where=where)
+            _validate_images(frame, segment_dir, where=where)
             key = _source_key(source_file, expected_index)
             if key in sources:
                 raise ValueError(f"Duplicate source reference: {key}")
@@ -233,7 +280,6 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
             "A pure teleoperation episode is a demonstration, not a correction episode."
         )
     return sources, all_refs
-
 
 def _validate_manifest_category(episode_dir: Path, manifest: dict, *, allow_dry_run: bool) -> None:
     outcome = manifest.get("outcome", manifest.get("decision"))
@@ -274,11 +320,19 @@ def _validate_timeline(
     timeline_path = episode_dir / "timeline.jsonl"
     timeline = _load_jsonl(timeline_path)
     if not timeline:
-        raise ValueError(f"Missing/empty strict behavior timeline: {timeline_path}")
-    if manifest.get("timeline_schema") != TIMELINE_SCHEMA:
-        raise ValueError(
-            f"Unsupported/missing timeline schema in {episode_dir}: {manifest.get('timeline_schema')!r}"
-        )
+        raise ValueError(f"Missing/empty behavior timeline: {timeline_path}")
+
+    schema = manifest.get("timeline_schema")
+    has_intervention = bool(manifest.get("has_intervention", False))
+    if schema == LEGACY_TIMELINE_SCHEMA:
+        if has_intervention:
+            raise ValueError(
+                f"Legacy correction timeline {episode_dir} is not accepted by the new active-control contract; "
+                "re-record correction data."
+            )
+    elif schema != TIMELINE_SCHEMA:
+        raise ValueError(f"Unsupported/missing timeline schema in {episode_dir}: {schema!r}")
+
     if len(timeline) != int(manifest.get("timeline_frame_count", -1)):
         raise ValueError(f"Timeline frame count mismatch: {episode_dir}")
     if len(timeline) != len(all_source_refs):
@@ -301,49 +355,35 @@ def _validate_timeline(
     previous_mono: int | None = None
     previous_source: str | None = None
     previous_generation: int | None = None
-    max_abs_jitter_ns = 0
-    min_dt_ns: int | None = None
-    max_dt_ns: int | None = None
-    dt_values_ns: list[int] = []
-    abs_jitter_values_ns: list[int] = []
-    missing_tick_count = 0
-    transition_count = 0
-    policy_to_intervention_count = 0
-    intervention_to_policy_count = 0
-    intervention_frame_count = 0
-    intervention_block_count = 0
+    current_source_segment_index = -1
     current_intervention_segment: int | None = None
+    intervention_block_count = 0
+    policy_frame_count = 0
+    intervention_frame_count = 0
+    missing_tick_count = 0
+    same_source_dt_values_ns: list[int] = []
+    same_source_abs_jitter_ns: list[int] = []
+    transition_counts: dict[str, int] = {}
+    transition_audits: list[dict[str, Any]] = []
 
     for expected_timeline_index, entry in enumerate(timeline):
+        where = f"{episode_dir}:{expected_timeline_index}"
         if int(entry.get("timeline_index", -1)) != expected_timeline_index:
-            raise ValueError(f"Non-contiguous timeline_index at {episode_dir}:{expected_timeline_index}")
+            raise ValueError(f"Non-contiguous timeline_index at {where}")
 
         source = str(entry.get("control_source", ""))
-        intervention_flag = bool(entry.get("intervention_flag", False))
-        if source not in {"policy", "intervention"}:
-            raise ValueError(f"Unknown control_source={source!r} at {episode_dir}:{expected_timeline_index}")
-        if intervention_flag != (source == "intervention"):
-            raise ValueError(f"control_source/intervention_flag mismatch at {episode_dir}:{expected_timeline_index}")
-
+        intervention_flag, action_source = _validate_source_labels(entry, source, where=where)
         segment_value = entry.get("intervention_segment_index")
-        if source == "policy":
-            if segment_value is not None:
-                raise ValueError(
-                    f"POLICY timeline frame must not carry intervention_segment_index at "
-                    f"{episode_dir}:{expected_timeline_index}"
-                )
-            intervention_segment_index = None
-        else:
+        if source == "intervention":
             if segment_value is None:
-                raise ValueError(
-                    f"intervention timeline frame missing intervention_segment_index at "
-                    f"{episode_dir}:{expected_timeline_index}"
-                )
+                raise ValueError(f"intervention frame missing intervention_segment_index at {where}")
             intervention_segment_index = int(segment_value)
             if intervention_segment_index < 0:
-                raise ValueError(
-                    f"Negative intervention_segment_index at {episode_dir}:{expected_timeline_index}"
-                )
+                raise ValueError(f"Negative intervention_segment_index at {where}")
+        else:
+            if segment_value is not None:
+                raise ValueError(f"POLICY frame must not carry intervention_segment_index at {where}")
+            intervention_segment_index = None
 
         source_file = str(Path(str(entry.get("source_file", ""))).as_posix())
         source_frame_index = int(entry.get("source_frame_index", -1))
@@ -361,9 +401,8 @@ def _validate_timeline(
         generation = int(entry.get("control_generation", -1))
         action_timestamp_ns = int(entry.get("action_timestamp_ns", -1))
         if min(tick, mono, wall, generation, action_timestamp_ns) < 0:
-            raise ValueError(f"Negative/missing temporal field at {episode_dir}:{expected_timeline_index}")
+            raise ValueError(f"Negative/missing temporal field at {where}")
 
-        # Source record and timeline must describe the exact same physical sample.
         for field, expected in (
             ("control_tick_index", tick),
             ("monotonic_timestamp_ns", mono),
@@ -372,126 +411,141 @@ def _validate_timeline(
         ):
             if int(source_frame.get(field, -1)) != expected:
                 raise ValueError(
-                    f"Timeline/source {field} mismatch at {episode_dir}:{expected_timeline_index}: "
-                    f"timeline={expected}, source={source_frame.get(field)!r}"
+                    f"Timeline/source {field} mismatch at {where}: timeline={expected}, "
+                    f"source={source_frame.get(field)!r}"
                 )
-        if str(source_frame.get("control_source")) != source:
-            raise ValueError(f"Timeline/source control_source mismatch at {episode_dir}:{expected_timeline_index}")
-        if bool(source_frame.get("intervention_flag")) != intervention_flag:
-            raise ValueError(f"Timeline/source intervention_flag mismatch at {episode_dir}:{expected_timeline_index}")
+        sf_intervention, sf_action_source = _validate_source_labels(
+            source_frame, source, where=f"{where}:source"
+        )
+        if (sf_intervention, sf_action_source) != (intervention_flag, action_source):
+            raise ValueError(f"Timeline/source behavior provenance mismatch at {where}")
         source_segment_value = source_frame.get("intervention_segment_index")
-        if source == "policy":
-            if source_segment_value is not None:
-                raise ValueError(
-                    f"POLICY source frame unexpectedly has intervention_segment_index at "
-                    f"{episode_dir}:{expected_timeline_index}"
-                )
-        elif int(source_segment_value) != intervention_segment_index:
-            raise ValueError(
-                f"Timeline/source intervention_segment_index mismatch at "
-                f"{episode_dir}:{expected_timeline_index}: timeline={intervention_segment_index}, "
-                f"source={source_segment_value}"
-            )
+        if source == "intervention":
+            if int(source_segment_value) != intervention_segment_index:
+                raise ValueError(f"Timeline/source intervention_segment_index mismatch at {where}")
+        elif source_segment_value is not None:
+            raise ValueError(f"POLICY source frame unexpectedly has intervention_segment_index at {where}")
         if int(source_frame.get("_action_timestamp_ns", -1)) != action_timestamp_ns:
-            raise ValueError(f"Timeline/source action timestamp mismatch at {episode_dir}:{expected_timeline_index}")
+            raise ValueError(f"Timeline/source action timestamp mismatch at {where}")
 
         source_transition = previous_source is not None and source != previous_source
         transition_type = "none"
         tick_delta = None
         dt_ns = None
         jitter_ns = None
+        transition_real_gap_ns = None
+        transition_compressed_wait_ns = None
+        action_jump_l2 = None
+        action_jump_linf = None
+        action_jump_mean_abs = None
+
         if previous_tick is not None and previous_mono is not None:
             tick_delta = tick - previous_tick
             if tick_delta <= 0:
-                raise ValueError(f"Non-increasing control_tick_index at {episode_dir}:{expected_timeline_index}")
+                raise ValueError(f"Non-increasing logical control_tick_index at {where}")
             if not allow_temporal_gaps and tick_delta != 1:
                 raise ValueError(
-                    f"Missing behavior control tick at {episode_dir}:{expected_timeline_index}: "
-                    f"previous={previous_tick}, current={tick}. Formal 15 Hz stitching requires delta=1."
+                    f"Missing logical behavior tick at {where}: previous={previous_tick}, current={tick}. "
+                    "Active-control concatenation requires delta=1."
                 )
             missing_tick_count += max(0, tick_delta - 1)
-
             dt_ns = mono - previous_mono
             if dt_ns <= 0:
-                raise ValueError(f"Non-increasing monotonic time at {episode_dir}:{expected_timeline_index}")
-            expected_dt_ns = nominal_period_ns * tick_delta
-            jitter_ns = dt_ns - expected_dt_ns
-            max_abs_jitter_ns = max(max_abs_jitter_ns, abs(jitter_ns))
-            min_dt_ns = dt_ns if min_dt_ns is None else min(min_dt_ns, dt_ns)
-            max_dt_ns = dt_ns if max_dt_ns is None else max(max_dt_ns, dt_ns)
-            dt_values_ns.append(int(dt_ns))
-            abs_jitter_values_ns.append(int(abs(jitter_ns)))
-            if abs(jitter_ns) > max_jitter_ns:
-                raise ValueError(
-                    f"15 Hz temporal jitter exceeded at {episode_dir}:{expected_timeline_index}: "
-                    f"dt={dt_ns / 1e6:.3f} ms, expected={expected_dt_ns / 1e6:.3f} ms, "
-                    f"jitter={jitter_ns / 1e6:.3f} ms, limit={temporal_max_jitter_ms:.3f} ms"
-                )
+                raise ValueError(f"Non-increasing monotonic time at {where}")
 
             if source_transition:
-                transition_count += 1
                 transition_type = f"{previous_source}_to_{source}"
-                if previous_source == "policy" and source == "intervention":
-                    policy_to_intervention_count += 1
-                elif previous_source == "intervention" and source == "policy":
-                    intervention_to_policy_count += 1
+                transition_counts[transition_type] = transition_counts.get(transition_type, 0) + 1
+                if transition_type not in {"policy_to_intervention", "intervention_to_policy"}:
+                    raise ValueError(f"Unsupported source transition {transition_type} at {where}")
                 if previous_generation is None or generation != previous_generation + 1:
                     raise ValueError(
-                        f"Controller source transition must advance control_generation exactly by one at "
-                        f"{episode_dir}:{expected_timeline_index}: "
+                        f"Controller source transition must advance control_generation exactly by one at {where}: "
                         f"{previous_generation}->{generation}"
                     )
-            elif previous_generation is not None and generation != previous_generation:
-                raise ValueError(
-                    f"control_generation changed without controller-source transition at "
-                    f"{episode_dir}:{expected_timeline_index}: {previous_generation}->{generation}"
+                current_source_segment_index += 1
+                transition_real_gap_ns = int(dt_ns)
+                transition_compressed_wait_ns = int(max(0, dt_ns - nominal_period_ns * tick_delta))
+                prev_action = np.asarray(merged[-1]["_behavior_action20"], dtype=np.float64)
+                cur_action = np.asarray(source_frame["_behavior_action20"], dtype=np.float64)
+                diff = cur_action - prev_action
+                action_jump_l2 = float(np.linalg.norm(diff))
+                action_jump_linf = float(np.max(np.abs(diff)))
+                action_jump_mean_abs = float(np.mean(np.abs(diff)))
+                transition_audits.append(
+                    {
+                        "output_frame_index": int(expected_timeline_index),
+                        "transition_type": transition_type,
+                        "previous_control_generation": int(previous_generation),
+                        "control_generation": int(generation),
+                        "real_gap_ms": float(dt_ns / 1e6),
+                        "compressed_wait_ms": float(transition_compressed_wait_ns / 1e6),
+                        "action_jump_l2": action_jump_l2,
+                        "action_jump_linf": action_jump_linf,
+                        "action_jump_mean_abs": action_jump_mean_abs,
+                    }
                 )
+            else:
+                if previous_generation is not None and generation != previous_generation:
+                    raise ValueError(
+                        f"control_generation changed without recorded controller-source transition at {where}: "
+                        f"{previous_generation}->{generation}"
+                    )
+                expected_dt_ns = nominal_period_ns * tick_delta
+                jitter_ns = dt_ns - expected_dt_ns
+                same_source_dt_values_ns.append(int(dt_ns))
+                same_source_abs_jitter_ns.append(int(abs(jitter_ns)))
+                if abs(jitter_ns) > max_jitter_ns:
+                    raise ValueError(
+                        f"15 Hz segment jitter exceeded at {where}: dt={dt_ns / 1e6:.3f} ms, "
+                        f"expected={expected_dt_ns / 1e6:.3f} ms, "
+                        f"jitter={jitter_ns / 1e6:.3f} ms, limit={temporal_max_jitter_ms:.3f} ms"
+                    )
+        else:
+            current_source_segment_index = 0
 
-        # Each contiguous intervention block maps to exactly one manifest segment.
         if source == "intervention":
+            intervention_frame_count += 1
             if previous_source != "intervention":
                 if intervention_segment_index != intervention_block_count:
                     raise ValueError(
-                        f"Unexpected intervention segment order at {episode_dir}:{expected_timeline_index}: "
+                        f"Unexpected intervention segment order at {where}: "
                         f"expected={intervention_block_count}, got={intervention_segment_index}"
                     )
                 current_intervention_segment = intervention_segment_index
                 intervention_block_count += 1
             elif intervention_segment_index != current_intervention_segment:
                 raise ValueError(
-                    f"intervention_segment_index changed inside one contiguous intervention block at "
-                    f"{episode_dir}:{expected_timeline_index}"
+                    f"intervention_segment_index changed inside one contiguous intervention block at {where}"
                 )
         else:
+            policy_frame_count += 1
             current_intervention_segment = None
 
-        # Action/source temporal integrity.
+        publish_latency_ns = None
+        intervention_action_age_ns = None
         if source == "policy":
             publish_latency_ns = action_timestamp_ns - mono
             if publish_latency_ns < 0:
-                raise ValueError(f"POLICY publish predates control tick at {episode_dir}:{expected_timeline_index}")
+                raise ValueError(f"POLICY publish predates behavior sample at {where}")
             if publish_latency_ns > max_policy_latency_ns:
                 raise ValueError(
-                    f"POLICY publish latency too large at {episode_dir}:{expected_timeline_index}: "
+                    f"POLICY publish latency too large at {where}: "
                     f"{publish_latency_ns / 1e6:.3f} ms > {policy_publish_max_latency_ms:.3f} ms"
                 )
-            intervention_action_age_ns = None
         else:
-            intervention_frame_count += 1
             intervention_action_age_ns = mono - action_timestamp_ns
             if intervention_action_age_ns < -intervention_future_tolerance_ns:
                 raise ValueError(
-                    f"intervention_action timestamp is too far after control tick at "
-                    f"{episode_dir}:{expected_timeline_index}: "
+                    f"intervention_action timestamp is too far after behavior sample at {where}: "
                     f"{-intervention_action_age_ns / 1e6:.3f} ms"
                 )
             if intervention_action_age_ns > configured_action_max_age_ns:
                 raise ValueError(
-                    f"intervention_action too stale at {episode_dir}:{expected_timeline_index}: "
+                    f"intervention_action too stale at {where}: "
                     f"age={intervention_action_age_ns / 1e6:.3f} ms > "
                     f"configured={configured_action_max_age_ns / 1e6:.3f} ms"
                 )
-            publish_latency_ns = None
 
         merged.append(
             {
@@ -502,16 +556,24 @@ def _validate_timeline(
                 "_monotonic_timestamp_ns": mono,
                 "_wall_timestamp_ns": wall,
                 "_control_generation": generation,
+                "_action_source": action_source,
+                "_source_segment_index": int(current_source_segment_index),
                 "_source_transition": source_transition,
                 "_transition_type": transition_type,
                 "_tick_delta": tick_delta,
                 "_dt_ns": dt_ns,
                 "_jitter_ns": jitter_ns,
+                "_transition_real_gap_ns": transition_real_gap_ns,
+                "_transition_compressed_wait_ns": transition_compressed_wait_ns,
+                "_action_jump_l2": action_jump_l2,
+                "_action_jump_linf": action_jump_linf,
+                "_action_jump_mean_abs": action_jump_mean_abs,
                 "_action_timestamp_ns": action_timestamp_ns,
                 "_policy_publish_latency_ns": publish_latency_ns,
                 "_intervention_action_age_ns": intervention_action_age_ns,
                 "_intervention_segment_index": intervention_segment_index,
                 "intervention_flag": intervention_flag,
+                "action_source": action_source,
                 "control_source": source,
             }
         )
@@ -526,7 +588,6 @@ def _validate_timeline(
             f"Timeline intervention segment count mismatch in {episode_dir}: "
             f"timeline_blocks={intervention_block_count}, manifest={expected_intervention_blocks}"
         )
-
     if used_refs != all_source_refs:
         missing = sorted(all_source_refs - used_refs)
         extra = sorted(used_refs - all_source_refs)
@@ -535,9 +596,7 @@ def _validate_timeline(
             f"unreferenced={missing[:5]}, unexpected={extra[:5]}"
         )
 
-    intervention_positions = [
-        i for i, frame in enumerate(merged) if frame["control_source"] == "intervention"
-    ]
+    intervention_positions = [i for i, frame in enumerate(merged) if frame["control_source"] == "intervention"]
     first_intervention_index = intervention_positions[0] if intervention_positions else None
     last_intervention_index = intervention_positions[-1] if intervention_positions else None
     has_policy_before_first_intervention = bool(
@@ -549,69 +608,66 @@ def _validate_timeline(
         and any(frame["control_source"] == "policy" for frame in merged[last_intervention_index + 1 :])
     )
 
-    first_tick = int(merged[0]["_control_tick_index"])
-    last_tick = int(merged[-1]["_control_tick_index"])
-    observed_span_ns = int(merged[-1]["_monotonic_timestamp_ns"] - merged[0]["_monotonic_timestamp_ns"])
-    expected_span_ns = nominal_period_ns * max(0, last_tick - first_tick)
+    transition_waits_ns = [int(item["compressed_wait_ms"] * 1e6) for item in transition_audits]
     summary = {
         "episode_path": str(episode_dir),
+        "timeline_schema": schema,
+        "timeline_semantics": "active_control_segments_concat",
         "frames": len(merged),
-        "policy_frames": len(merged) - intervention_frame_count,
-        "intervention_frames": intervention_frame_count,
-        "source_transitions": transition_count,
-        "policy_to_intervention_transitions": policy_to_intervention_count,
-        "intervention_to_policy_transitions": intervention_to_policy_count,
-        "intervention_segments": intervention_block_count,
+        "policy_frames": int(policy_frame_count),
+        "intervention_frames": int(intervention_frame_count),
+        "source_segments": int(current_source_segment_index + 1),
+        "source_transitions": int(sum(transition_counts.values())),
+        "transition_counts": transition_counts,
+        "transition_audits": transition_audits,
+        "policy_to_intervention_transitions": int(transition_counts.get("policy_to_intervention", 0)),
+        "intervention_to_policy_transitions": int(transition_counts.get("intervention_to_policy", 0)),
+        "intervention_segments": int(intervention_block_count),
         "has_policy_before_first_intervention": has_policy_before_first_intervention,
         "has_policy_after_last_intervention": has_policy_after_last_intervention,
-        "first_control_tick": first_tick,
-        "last_control_tick": last_tick,
-        "missing_control_ticks": missing_tick_count,
+        "first_control_tick": int(merged[0]["_control_tick_index"]),
+        "last_control_tick": int(merged[-1]["_control_tick_index"]),
+        "missing_control_ticks": int(missing_tick_count),
         "nominal_fps": int(fps),
         "nominal_period_ms": nominal_period_ns / 1e6,
-        "observed_span_ms": observed_span_ns / 1e6,
-        "expected_span_ms": expected_span_ns / 1e6,
-        "max_abs_jitter_ms": max_abs_jitter_ns / 1e6,
-        "p95_abs_jitter_ms": (
+        "same_source_max_abs_jitter_ms": (
+            0.0 if not same_source_abs_jitter_ns else max(same_source_abs_jitter_ns) / 1e6
+        ),
+        "same_source_p95_abs_jitter_ms": (
             0.0
-            if not abs_jitter_values_ns
-            else float(np.percentile(np.asarray(abs_jitter_values_ns, dtype=np.float64), 95)) / 1e6
+            if not same_source_abs_jitter_ns
+            else float(np.percentile(np.asarray(same_source_abs_jitter_ns, dtype=np.float64), 95)) / 1e6
         ),
-        "min_dt_ms": None if min_dt_ns is None else min_dt_ns / 1e6,
-        "max_dt_ms": None if max_dt_ns is None else max_dt_ns / 1e6,
-        "mean_dt_ms": (
+        "same_source_mean_dt_ms": (
             None
-            if not dt_values_ns
-            else float(np.mean(np.asarray(dt_values_ns, dtype=np.float64))) / 1e6
+            if not same_source_dt_values_ns
+            else float(np.mean(np.asarray(same_source_dt_values_ns, dtype=np.float64))) / 1e6
         ),
-        "std_dt_ms": (
+        "same_source_std_dt_ms": (
             None
-            if not dt_values_ns
-            else float(np.std(np.asarray(dt_values_ns, dtype=np.float64))) / 1e6
+            if not same_source_dt_values_ns
+            else float(np.std(np.asarray(same_source_dt_values_ns, dtype=np.float64))) / 1e6
         ),
-        "strict_contiguous_control_ticks": not allow_temporal_gaps,
+        "transition_compressed_wait_total_ms": float(sum(transition_waits_ns) / 1e6),
+        "transition_compressed_wait_max_ms": (
+            0.0 if not transition_waits_ns else float(max(transition_waits_ns) / 1e6)
+        ),
+        "strict_contiguous_logical_control_ticks": not allow_temporal_gaps,
+        "strict_15hz_within_source_segments": True,
         "temporal_max_jitter_ms": float(temporal_max_jitter_ms),
     }
     return merged, summary
 
-
-def _annotate_action_chunk_boundaries(
-    frames: list[dict], action_horizon: int
-) -> dict[str, Any]:
-    """Audit H-step windows that cross POLICY/intervention boundaries.
-
-    This is diagnostic only: it does not remove frames or change RECAP labels.
-    """
+def _annotate_action_chunk_boundaries(frames: list[dict], action_horizon: int) -> dict[str, Any]:
+    """Audit H-step chunks; POLICY<->intervention boundaries remain valid supervision."""
     if action_horizon <= 0:
         raise ValueError("action_horizon must be positive")
     if not frames:
         raise ValueError("Cannot audit an empty episode")
-
     n = len(frames)
     sources = [str(frame["control_source"]) for frame in frames]
     transition_positions = [i for i in range(1, n) if sources[i] != sources[i - 1]]
     transition_set = set(transition_positions)
-
     next_transition: list[int | None] = [None] * n
     next_idx: int | None = None
     for i in range(n - 1, -1, -1):
@@ -624,7 +680,6 @@ def _annotate_action_chunk_boundaries(
     crossing_policy = 0
     crossing_intervention = 0
     truncated_total = 0
-
     for i, frame in enumerate(frames):
         if i in transition_set:
             previous_transition = i
@@ -634,7 +689,6 @@ def _annotate_action_chunk_boundaries(
         intervention_steps = sum(source == "intervention" for source in window_sources)
         crosses = any(source != sources[i] for source in window_sources)
         truncated = valid_steps < action_horizon
-
         frame["_steps_since_control_transition"] = int(i - previous_transition)
         frame["_steps_to_next_control_transition"] = (
             None if next_transition[i] is None else int(next_transition[i] - i)
@@ -646,7 +700,6 @@ def _annotate_action_chunk_boundaries(
         frame["_chunk_all_intervention"] = bool(intervention_steps == valid_steps)
         frame["_chunk_crosses_control_boundary"] = bool(crosses)
         frame["_chunk_truncated_by_episode_end"] = bool(truncated)
-
         crossing_total += int(crosses)
         crossing_policy += int(crosses and sources[i] == "policy")
         crossing_intervention += int(crosses and sources[i] == "intervention")
@@ -659,7 +712,6 @@ def _annotate_action_chunk_boundaries(
         "intervention_chunk_boundary_crossing_anchors": int(crossing_intervention),
         "chunk_truncated_by_episode_end_anchors": int(truncated_total),
     }
-
 
 def load_episode(
     episode_dir: Path,
@@ -720,14 +772,16 @@ def build_features(image_shapes: dict[str, tuple[int, ...]]) -> dict:
         {
             "observation.state": {"dtype": "float32", "shape": (20,), "names": STATE_NAMES},
             "action": {"dtype": "float32", "shape": (20,), "names": ACTION_NAMES},
-            # This is the RECAP correction label used later to force expert intervention frames positive.
             "intervention_flag": {"dtype": "bool", "shape": (1,), "names": None},
+            # 0=POLICY, 1=VR/intervention.  Kept explicitly for later action-curve coloring.
+            "action_source": {"dtype": "int64", "shape": (1,), "names": ["source_id"]},
+            # Increments at every POLICY<->VR boundary within one episode.
+            "source_segment_index": {"dtype": "int64", "shape": (1,), "names": ["segment_index"]},
             "is_success": {"dtype": "bool", "shape": (1,), "names": None},
             "done": {"dtype": "bool", "shape": (1,), "names": None},
         }
     )
     return features
-
 
 def _write_temporal_frame_sidecar(
     stream,
@@ -749,13 +803,22 @@ def _write_temporal_frame_sidecar(
         "monotonic_timestamp_ns": int(frame["_monotonic_timestamp_ns"]),
         "timestamp_ns": int(frame["_wall_timestamp_ns"]),
         "control_source": str(frame["control_source"]),
+        "action_source": int(frame["_action_source"]),
+        "source_segment_index": int(frame["_source_segment_index"]),
         "intervention_flag": bool(frame["intervention_flag"]),
+        "requested_control_mode": frame.get("requested_control_mode"),
+        "control_phase": frame.get("control_phase"),
         "control_generation": int(frame["_control_generation"]),
         "source_transition": bool(frame["_source_transition"]),
         "transition_type": str(frame["_transition_type"]),
         "tick_delta": frame["_tick_delta"],
-        "dt_ns": frame["_dt_ns"],
-        "jitter_ns": frame["_jitter_ns"],
+        "raw_dt_ns": frame["_dt_ns"],
+        "same_source_jitter_ns": frame["_jitter_ns"],
+        "transition_real_gap_ns": frame["_transition_real_gap_ns"],
+        "transition_compressed_wait_ns": frame["_transition_compressed_wait_ns"],
+        "action_jump_l2": frame["_action_jump_l2"],
+        "action_jump_linf": frame["_action_jump_linf"],
+        "action_jump_mean_abs": frame["_action_jump_mean_abs"],
         "action_timestamp_ns": int(frame["_action_timestamp_ns"]),
         "policy_publish_latency_ns": frame["_policy_publish_latency_ns"],
         "intervention_action_age_ns": frame["_intervention_action_age_ns"],
@@ -772,7 +835,6 @@ def _write_temporal_frame_sidecar(
     }
     stream.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-
 def convert_dataset(
     input_root: Path,
     output_root: Path,
@@ -787,7 +849,7 @@ def convert_dataset(
     allow_temporal_gaps: bool = False,
     allow_dry_run: bool = False,
 ) -> tuple[int, int]:
-    """Strictly validate raw timing, then emit an exact fixed-rate LeRobot dataset."""
+    """Validate active 15 Hz segments, compress switch waits, and emit fixed-rate LeRobot."""
     input_root = input_root.expanduser().resolve()
     output_root = output_root.expanduser().resolve()
     if output_root.exists():
@@ -832,6 +894,7 @@ def convert_dataset(
     total_frames = 0
     correction_episodes = 0
     intervention_frames_total = 0
+    policy_frames_total = 0
     temporal_summaries: list[dict[str, Any]] = []
 
     with open(temporal_sidecar_path, "w", encoding="utf-8") as temporal_stream:
@@ -865,13 +928,18 @@ def convert_dataset(
                             f"expected {image_shapes[camera]}, got {images[feature].shape}"
                         )
                 intervention_flag = bool(frame["intervention_flag"])
+                action_source = int(frame["_action_source"])
+                source_segment_index = int(frame["_source_segment_index"])
                 intervention_frames_total += int(intervention_flag)
+                policy_frames_total += int(not intervention_flag)
                 dataset.add_frame(
                     {
                         **images,
                         "observation.state": np.asarray(frame["state20"], dtype=np.float32),
                         "action": np.asarray(frame["_behavior_action20"], dtype=np.float32),
                         "intervention_flag": np.asarray([intervention_flag], dtype=np.bool_),
+                        "action_source": np.asarray([action_source], dtype=np.int64),
+                        "source_segment_index": np.asarray([source_segment_index], dtype=np.int64),
                         "is_success": np.asarray([is_success], dtype=np.bool_),
                         "done": np.asarray([index == len(frames) - 1], dtype=np.bool_),
                     },
@@ -897,13 +965,14 @@ def convert_dataset(
         raise ValueError(f"Mixed policy IDs in one conversion: {sorted(policy_ids)}")
 
     provenance = {
-        "schema": "recap_r1pro_provenance_v2",
+        "schema": "recap_r1pro_provenance_v4_active_control_concat",
         "source_input": str(input_root),
         "round_id": next(iter(round_ids), None),
         "policy_id": next(iter(policy_ids), None),
         "episodes": len(episode_dirs),
         "correction_episodes": correction_episodes,
         "frames": total_frames,
+        "policy_frames": policy_frames_total,
         "intervention_frames": intervention_frames_total,
         "fps": int(fps),
         "action_horizon": int(action_horizon),
@@ -913,26 +982,39 @@ def convert_dataset(
         "policy_publish_max_latency_ms": float(policy_publish_max_latency_ms),
         "intervention_action_future_tolerance_ms": float(intervention_action_future_tolerance_ms),
         "temporal_stitch_sidecar": temporal_sidecar_path.name,
+        "timeline_semantics": "active_control_segments_concat",
+        "transition_wait_recording": "excluded",
+        "final_timestamp_semantics": "frame_index_divided_by_15_after_active_segment_concatenation",
         "intervention_action_semantics": "absolute_robot_facing_target20",
+        "action_source_semantics": {"0": "policy", "1": "intervention"},
+        "source_segment_index_semantics": "increments_at_each_policy_intervention_boundary",
     }
     provenance_path = output_root / "meta" / "recap_provenance.json"
     provenance_path.write_text(json.dumps(provenance, ensure_ascii=False, indent=2), encoding="utf-8")
 
     report = {
-        "schema": "recap_r1pro_temporal_stitch_report_v2",
+        "schema": "recap_r1pro_temporal_stitch_report_v4_active_control_concat",
         "formal_conversion_passed": True,
         "fps": int(fps),
         "action_horizon": int(action_horizon),
         "nominal_period_ms": 1000.0 / fps,
-        "strict_contiguous_control_ticks": not allow_temporal_gaps,
+        "timeline_semantics": "active_control_segments_concat",
+        "strict_contiguous_logical_control_ticks": not allow_temporal_gaps,
+        "strict_15hz_within_source_segments": True,
+        "source_transition_wait_is_compressed": True,
         "temporal_max_jitter_ms": float(temporal_max_jitter_ms),
         "episodes": temporal_summaries,
-        "global_max_abs_jitter_ms": max(
-            (float(summary["max_abs_jitter_ms"]) for summary in temporal_summaries),
+        "global_missing_control_ticks": sum(int(summary["missing_control_ticks"]) for summary in temporal_summaries),
+        "global_same_source_max_abs_jitter_ms": max(
+            (float(summary["same_source_max_abs_jitter_ms"]) for summary in temporal_summaries),
             default=0.0,
         ),
-        "global_missing_control_ticks": sum(
-            int(summary["missing_control_ticks"]) for summary in temporal_summaries
+        "global_transition_compressed_wait_total_ms": sum(
+            float(summary["transition_compressed_wait_total_ms"]) for summary in temporal_summaries
+        ),
+        "global_transition_compressed_wait_max_ms": max(
+            (float(summary["transition_compressed_wait_max_ms"]) for summary in temporal_summaries),
+            default=0.0,
         ),
         "global_chunk_boundary_crossing_anchors": sum(
             int(summary["chunk_boundary_crossing_anchors"]) for summary in temporal_summaries

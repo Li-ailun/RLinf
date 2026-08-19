@@ -50,7 +50,7 @@ htmlcov/
 
 # Local experiment / debug outputs
 wandb/
-/analysis/r1pro_policy_records/
+/datasets/analysis/r1pro_policy_records/
 
 # Keep CMake package manifests
 !**/CMakeLists.txt

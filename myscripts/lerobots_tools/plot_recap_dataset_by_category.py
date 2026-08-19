@@ -40,7 +40,7 @@ source .venv/bin/activate
 
 python myscripts/lerobots_tools/plot_recap_dataset_by_category.py \
   --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
-  --out-dir /home/lixiang/PROJECT/RLinf/analysis/recap_round_001_action_report \
+  --out-dir /home/lixiang/PROJECT/RLinf/datasets/analysis/recap_round_001_action_report \
   --interactive-only \
   --interactive-default-group-size 1 \
   --interactive-group-sizes 1,5,10,20 \
@@ -49,7 +49,7 @@ python myscripts/lerobots_tools/plot_recap_dataset_by_category.py \
 Static + interactive:
 python myscripts/lerobots_tools/plot_recap_dataset_by_category.py \
   --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
-  --out-dir /home/lixiang/PROJECT/RLinf/analysis/recap_round_001_action_report \
+  --out-dir /home/lixiang/PROJECT/RLinf/datasets/analysis/recap_round_001_action_report \
   --plot-mode all \
   --interactive-groups \
   --open-html

@@ -914,7 +914,7 @@ def parse_args():
 
     parser.add_argument("--show-images", action="store_true")
     parser.add_argument("--record-debug", action="store_true")
-    parser.add_argument("--record-dir", default="/home/lixiang/PROJECT/RLinf/analysis/r1pro_policy_records/latest")
+    parser.add_argument("--record-dir", default="/home/lixiang/PROJECT/RLinf/datasets/analysis/r1pro_policy_records/latest")
     parser.add_argument("--record-images", action="store_true")
 
     parser.add_argument("--topic-cam-high", default=TOPIC_CAM_HIGH)

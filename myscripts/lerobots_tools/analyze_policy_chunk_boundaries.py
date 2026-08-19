@@ -62,7 +62,7 @@ def parse_args() -> argparse.Namespace:
         "--out-dir",
         type=Path,
         default=Path(
-            "/home/lixiang/PROJECT/RLinf/analysis/"
+            "/home/lixiang/PROJECT/RLinf/datasets/analysis/"
             "recap_round_001_chunk_boundary_stats"
         ),
     )

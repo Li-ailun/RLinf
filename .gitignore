@@ -28,3 +28,26 @@ rlinf/envs/maniskill/assets
 PKG-INFO
 *.egg-info/
 .claude/settings.json
+
+# Local R1 Pro / RECAP datasets
+/datasets/r1pro_recap/
+/datasets/lerobot/
+
+# Local vendored runtime dependencies
+/myscripts/vendor/
+
+# R1 Pro ROS2 workspace generated artifacts
+/r1pro_ros_ws/build/
+/r1pro_ros_ws/install/
+/r1pro_ros_ws/log/
+
+# Python / test caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local experiment / debug outputs
+wandb/
+/analysis/r1pro_policy_records/

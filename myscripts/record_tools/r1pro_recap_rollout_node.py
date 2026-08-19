@@ -40,13 +40,20 @@ RESET_GRIPPER_POSITION = 100.0
 RESET_RATE_HZ = 20.0
 
 
-def _load_openpi_client_module(openpi_root: Path):
-    server_dir = openpi_root / "myscripts/server"
-    client_package = openpi_root / "packages/openpi-client/src"
-    if not (server_dir / "r1pro_ros_client_node.py").is_file():
-        raise FileNotFoundError(f"R1 Pro ROS client not found under {server_dir}")
-    sys.path.insert(0, str(server_dir))
-    sys.path.insert(0, str(client_package))
+def _load_r1pro_client_module():
+    repo_root = Path(__file__).resolve().parents[2]
+    inference_dir = repo_root / "myscripts/inference_tools"
+    client_package = repo_root / "packages/openpi-client/src"
+
+    client_path = inference_dir / "r1pro_ros_client_node.py"
+    if not client_path.is_file():
+        raise FileNotFoundError(f"R1 Pro ROS client not found: {client_path}")
+
+    for path in (client_package, inference_dir):
+        path_str = str(path)
+        if path_str not in sys.path:
+            sys.path.insert(0, path_str)
+
     import r1pro_ros_client_node
 
     return r1pro_ros_client_node
@@ -55,14 +62,9 @@ def _load_openpi_client_module(openpi_root: Path):
 def _parse_rollout_args() -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument(
-        "--openpi-root",
-        type=Path,
-        default=Path(os.environ.get("OPENPI_ROOT", "/home/lixiang/PROJECT/openpi")),
-    )
-    parser.add_argument(
         "--rollout-root",
         type=Path,
-        default=Path("/home/lixiang/PROJECT/RLinf/rollouts/r1pro_recap"),
+        default=Path("/home/lixiang/PROJECT/RLinf/datasets/r1pro_recap"),
     )
     parser.add_argument("--reset-duration-sec", type=float, default=3.0)
     parser.add_argument("--round-id", type=int, required=True)
@@ -829,9 +831,8 @@ def main() -> None:
     if rollout_args.reset_duration_sec <= 0:
         raise ValueError("--reset-duration-sec must be positive")
 
-    openpi_root = rollout_args.openpi_root.expanduser().resolve()
     round_root = rollout_args.rollout_root.expanduser().resolve() / f"round_{rollout_args.round_id:03d}"
-    base_module = _load_openpi_client_module(openpi_root)
+    base_module = _load_r1pro_client_module()
     args, ros_args = _parse_base_args(base_module, remaining)
     client_class = _make_rollout_client_class(base_module)
 

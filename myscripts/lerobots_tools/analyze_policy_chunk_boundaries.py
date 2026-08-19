@@ -53,7 +53,7 @@ def parse_args() -> argparse.Namespace:
         "--accepted-root",
         type=Path,
         default=Path(
-            "/home/lixiang/PROJECT/RLinf/rollouts/r1pro_recap/"
+            "/home/lixiang/PROJECT/RLinf/datasets/r1pro_recap/"
             "round_001/accepted"
         ),
         help="RAW accepted root",

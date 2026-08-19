@@ -1,0 +1,6 @@
+# SwitchControlModeVR.srv
+# Request: true for VR mode, false for IK service mode
+bool use_vr_mode
+---
+bool success
+string message

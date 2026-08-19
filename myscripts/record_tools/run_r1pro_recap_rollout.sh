@@ -8,7 +8,6 @@
 set -eo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OPENPI_ROOT="${OPENPI_ROOT:-/home/lixiang/PROJECT/openpi}"
 ROS_PYTHON="${RLINF_ROS_PYTHON:-/home/lixiang/miniconda3/envs/point-flow-sim/bin/python}"
 
 if [[ ! -x "${ROS_PYTHON}" ]]; then
@@ -18,13 +17,21 @@ if [[ ! -x "${ROS_PYTHON}" ]]; then
 fi
 
 source /opt/ros/humble/setup.bash
+
+R1PRO_ROS_WS_SETUP="${REPO_ROOT}/r1pro_ros_ws/install/setup.bash"
+if [[ ! -f "${R1PRO_ROS_WS_SETUP}" ]]; then
+  echo "[ERROR] R1 Pro ROS workspace is not built: ${R1PRO_ROS_WS_SETUP}" >&2
+  echo "        Build it with: cd ${REPO_ROOT}/r1pro_ros_ws && colcon build --symlink-install" >&2
+  exit 1
+fi
+
+source "${R1PRO_ROS_WS_SETUP}"
 set -u
-export PYTHONPATH="${OPENPI_ROOT}/packages/openpi-client/src:${OPENPI_ROOT}/myscripts/server:${PYTHONPATH:-}"
+export PYTHONPATH="${REPO_ROOT}/packages/openpi-client/src:${REPO_ROOT}/myscripts/inference_tools:${REPO_ROOT}/src:${REPO_ROOT}:${PYTHONPATH:-}"
 
 exec "${ROS_PYTHON}" \
-  "${REPO_ROOT}/toolkits/recap_r1pro/r1pro_recap_rollout_node.py" \
-  --openpi-root "${OPENPI_ROOT}" \
-  --rollout-root "${ROLLOUT_ROOT:-${REPO_ROOT}/rollouts/r1pro_recap}" \
+  "${REPO_ROOT}/myscripts/record_tools/r1pro_recap_rollout_node.py" \
+  --rollout-root "${ROLLOUT_ROOT:-${REPO_ROOT}/datasets/r1pro_recap}" \
   --host "${HOST:-127.0.0.1}" \
   --port "${PORT:-8000}" \
   --rate-hz "${RATE_HZ:-15}" \

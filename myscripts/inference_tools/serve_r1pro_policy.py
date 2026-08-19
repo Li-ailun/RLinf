@@ -16,13 +16,24 @@ import logging
 import sys
 from pathlib import Path
 
-import numpy as np
-from omegaconf import OmegaConf
-from openpi.serving.websocket_policy_server import WebsocketPolicyServer
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_LOCAL_OPENPI_SRC = _REPO_ROOT / "src"
+_LOCAL_OPENPI_CLIENT_SRC = _REPO_ROOT / "packages/openpi-client/src"
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+for _path in (
+    _REPO_ROOT,
+    _LOCAL_OPENPI_CLIENT_SRC,
+    _LOCAL_OPENPI_SRC,
+):
+    _path_str = str(_path)
+    if _path_str not in sys.path:
+        sys.path.insert(0, _path_str)
 
-from rlinf.models.embodiment.openpi_cfg import get_model
+import numpy as np  # noqa: E402
+from omegaconf import OmegaConf  # noqa: E402
+from openpi.serving.websocket_policy_server import WebsocketPolicyServer  # noqa: E402
+
+from rlinf.models.embodiment.openpi_cfg import get_model  # noqa: E402
 from rlinf.models.embodiment.openpi_cfg.r1pro_policy_adapter import R1ProCfgPolicy
 
 

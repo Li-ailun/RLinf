@@ -38,8 +38,8 @@ Recommended:
 cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
-python toolkits/recap_r1pro/plot_recap_dataset_by_category.py \
-  --root /home/lixiang/PROJECT/RLinf/rollouts/lerobot/r1pro_recap_round_001_mixed \
+python myscripts/lerobots_tools/plot_recap_dataset_by_category.py \
+  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
   --out-dir /home/lixiang/PROJECT/RLinf/analysis/recap_round_001_action_report \
   --interactive-only \
   --interactive-default-group-size 1 \
@@ -47,8 +47,8 @@ python toolkits/recap_r1pro/plot_recap_dataset_by_category.py \
   --open-html
 
 Static + interactive:
-python toolkits/recap_r1pro/plot_recap_dataset_by_category.py \
-  --root /home/lixiang/PROJECT/RLinf/rollouts/lerobot/r1pro_recap_round_001_mixed \
+python myscripts/lerobots_tools/plot_recap_dataset_by_category.py \
+  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
   --out-dir /home/lixiang/PROJECT/RLinf/analysis/recap_round_001_action_report \
   --plot-mode all \
   --interactive-groups \

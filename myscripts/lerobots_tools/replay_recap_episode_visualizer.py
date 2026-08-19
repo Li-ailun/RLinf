@@ -13,7 +13,7 @@ Main view
 - current-frame cursor
 
 Designed for:
-  /home/lixiang/PROJECT/RLinf/rollouts/lerobot/r1pro_recap_round_001_mixed
+  /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed
 
 The reader is deliberately schema-tolerant:
 - LeRobot parquet images stored as bytes/path/arrays
@@ -67,8 +67,8 @@ DIM_NAMES = [
 HELP_TEXT = r"""
 Examples:
 
-python toolkits/recap_r1pro/replay_recap_episode_visualizer.py \
-  --root /home/lixiang/PROJECT/RLinf/rollouts/lerobot/r1pro_recap_round_001_mixed \
+python myscripts/lerobots_tools/replay_recap_episode_visualizer.py \
+  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
   --episode-index 4 \
   --rate 1
 

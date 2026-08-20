@@ -223,7 +223,8 @@ def sample_actions_cfg_rtc(
         )
         return prefix_padding, cache
 
-    uncond_padding, uncond_cache = build_prefix(language_tokens, language_masks)
+    scale = float(model.config.cfgrl_guidance_scale)
+
     if guidance_type == "positive":
         cond_tokens, cond_masks = positive_tokens, positive_masks
     elif guidance_type == "negative":
@@ -232,6 +233,18 @@ def sample_actions_cfg_rtc(
         cond_tokens = cond_masks = None
     else:
         raise ValueError(f"Unknown guidance_type: {guidance_type}")
+
+    skip_uncond_prefix = cond_tokens is not None and scale == 1.0
+
+    if skip_uncond_prefix:
+        # For guided inference with CFG scale=1, the unconditional
+        # velocity has zero coefficient, so its prefix/cache is unused.
+        uncond_padding = uncond_cache = None
+    else:
+        uncond_padding, uncond_cache = build_prefix(
+            language_tokens,
+            language_masks,
+        )
 
     if cond_tokens is not None:
         cond_padding, cond_cache = build_prefix(cond_tokens, cond_masks)
@@ -245,6 +258,26 @@ def sample_actions_cfg_rtc(
         expanded_time = time.expand(batch_size)
 
         def cfg_velocity(input_x: torch.Tensor) -> torch.Tensor:
+            if cond_padding is None:
+                return model.denoise_step(
+                    state,
+                    uncond_padding,
+                    uncond_cache,
+                    input_x,
+                    expanded_time,
+                )
+
+            if scale == 1.0:
+                # With CFG scale=1, the unconditional velocity has zero
+                # coefficient. Avoid the redundant denoiser forward.
+                return model.denoise_step(
+                    state,
+                    cond_padding,
+                    cond_cache,
+                    input_x,
+                    expanded_time,
+                )
+
             unconditional = model.denoise_step(
                 state,
                 uncond_padding,
@@ -252,8 +285,6 @@ def sample_actions_cfg_rtc(
                 input_x,
                 expanded_time,
             )
-            if cond_padding is None:
-                return unconditional
             conditional = model.denoise_step(
                 state,
                 cond_padding,
@@ -261,7 +292,6 @@ def sample_actions_cfg_rtc(
                 input_x,
                 expanded_time,
             )
-            scale = float(model.config.cfgrl_guidance_scale)
             return (1.0 - scale) * unconditional + scale * conditional
 
         velocity = apply_rtc_velocity_guidance(

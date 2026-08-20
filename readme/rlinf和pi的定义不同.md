@@ -1,0 +1,1 @@
+RLinf 官方 RECAP 在数据集层面只有 sft 和 rollout 两类：SFT 是已知成功的高质量轨迹并全部标 positive；rollout 是在线 experience，按 success/failure 计算 return 后再通过 Value/Advantage 区分 positive/negative。PI 原始 RECAP 的 human correction 不是第三种 dataset type，而是 rollout 中的一种特殊 frame——整个 correction episode 仍属于 rollout，但真正由人工执行的 correction action 强制 positive。RLinf 通用实现没有原生区分这种 frame，所以我们用 intervention_flag 补上这个规则。

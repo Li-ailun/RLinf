@@ -17,8 +17,18 @@ CHECKPOINT_DIR="$1"
 ASSETS_DIR="$2"
 shift 2
 
+# R1 Pro validated inference defaults:
+# - component-level torch.compile accelerates both normal and RTC inference.
+# - user-supplied arguments are appended afterwards, so these defaults can
+#   still be explicitly overridden from the command line when debugging.
+DEFAULT_SERVER_ARGS=(
+  --torch-compile-model-components
+  --torch-compile-mode max-autotune
+)
+
 exec "${REPO_ROOT}/.venv/bin/python" \
   "${REPO_ROOT}/myscripts/inference_tools/serve_r1pro_policy.py" \
   --checkpoint-dir "${CHECKPOINT_DIR}" \
   --assets-dir "${ASSETS_DIR}" \
+  "${DEFAULT_SERVER_ARGS[@]}" \
   "$@"

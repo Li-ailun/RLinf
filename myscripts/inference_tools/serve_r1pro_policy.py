@@ -30,6 +30,7 @@ for _path in (
         sys.path.insert(0, _path_str)
 
 import numpy as np  # noqa: E402
+import torch  # noqa: E402
 from omegaconf import OmegaConf  # noqa: E402
 from openpi.serving.websocket_policy_server import WebsocketPolicyServer  # noqa: E402
 
@@ -53,6 +54,34 @@ def parse_args() -> argparse.Namespace:
         default="positive",
     )
     parser.add_argument("--num-steps", type=int, default=10)
+    parser.add_argument(
+        "--torch-compile-sample-actions",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Compile the fully constructed CFG sample_actions path with "
+            "torch.compile. This currently accelerates non-RTC inference only."
+        ),
+    )
+    parser.add_argument(
+        "--torch-compile-model-components",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Compile the vision tower, PaliGemma language model, and Gemma "
+            "action-expert forward paths used by both regular and RTC inference."
+        ),
+    )
+    parser.add_argument(
+        "--torch-compile-mode",
+        default="max-autotune",
+        choices=[
+            "default",
+            "reduce-overhead",
+            "max-autotune",
+            "max-autotune-no-cudagraphs",
+        ],
+    )
     parser.add_argument(
         "--warmup-rtc", action=argparse.BooleanOptionalAction, default=True
     )
@@ -90,7 +119,69 @@ def build_policy(args: argparse.Namespace) -> R1ProCfgPolicy:
             },
         }
     )
-    return R1ProCfgPolicy(get_model(cfg), device=args.device)
+    policy = R1ProCfgPolicy(get_model(cfg), device=args.device)
+
+    if (
+        args.torch_compile_sample_actions
+        and args.torch_compile_model_components
+    ):
+        raise ValueError(
+            "--torch-compile-sample-actions and "
+            "--torch-compile-model-components are mutually exclusive"
+        )
+
+    if args.torch_compile_sample_actions:
+        # OpenPi0ForCFGActionPrediction intentionally restores its own
+        # uncompiled sample_actions after PI0Pytorch.__init__. Compile it here,
+        # after the CFG subclass is fully initialized and moved to the target
+        # device. This path primarily accelerates non-RTC inference.
+        policy._model.sample_actions = torch.compile(
+            policy._model.sample_actions,
+            mode=args.torch_compile_mode,
+        )
+        logging.info(
+            "Enabled torch.compile for CFG sample_actions: mode=%s",
+            args.torch_compile_mode,
+        )
+
+    if args.torch_compile_model_components:
+        model = policy._model
+        pe = model.paligemma_with_expert
+        pg = pe.paligemma
+
+        # Match the component-level strategy already used by RLinf's other
+        # OpenPI implementation. These are exactly the heavy forward paths
+        # reached by CFG/RTC prefix construction and denoising.
+        pg.model.vision_tower.forward = torch.compile(
+            pg.model.vision_tower.forward,
+            mode=args.torch_compile_mode,
+        )
+
+        language_compile_mode = (
+            "max-autotune-no-cudagraphs"
+            if args.torch_compile_mode == "max-autotune"
+            else args.torch_compile_mode
+        )
+        pg.language_model.forward = torch.compile(
+            pg.language_model.forward,
+            mode=language_compile_mode,
+        )
+
+        pe.gemma_expert.model.forward = torch.compile(
+            pe.gemma_expert.model.forward,
+            mode=args.torch_compile_mode,
+            fullgraph=True,
+        )
+
+        logging.info(
+            "Enabled torch.compile for CFG model components: "
+            "vision=%s, language=%s, expert=%s",
+            args.torch_compile_mode,
+            language_compile_mode,
+            args.torch_compile_mode,
+        )
+
+    return policy
 
 
 def warmup_policy(policy: R1ProCfgPolicy, prompt: str) -> None:

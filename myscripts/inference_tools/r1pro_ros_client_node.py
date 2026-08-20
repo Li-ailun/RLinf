@@ -344,12 +344,25 @@ class R1ProRosOpenPIClient(Node):
             "zeros": 3,
         }[self.args.rtc_prefix_attention_schedule]
 
-    def _estimate_rtc_inference_delay_steps(self) -> int:
+    def _estimate_rtc_inference_delay_steps(
+        self,
+        minimum_delay_steps: int = 0,
+    ) -> int:
         step_ms = 1000.0 / max(float(self.args.rate_hz), 1e-6)
-        delay = int(np.ceil(max(0.0, self.rtc_latency_max_ms) / step_ms))
+
+        # RTC must account for both:
+        #   1. actions elapsed while inference is running, and
+        #   2. actions that will elapse before the client is allowed to
+        #      promote the new chunk at the planned requery boundary.
+        latency_delay = int(
+            np.ceil(max(0.0, self.rtc_latency_max_ms) / step_ms)
+        )
+        delay = max(latency_delay, max(0, int(minimum_delay_steps)))
+
         max_delay = max(0, int(self.args.rtc_max_inference_delay_steps))
         if max_delay > 0:
             delay = min(delay, max_delay)
+
         return max(0, min(delay, ACTION_HORIZON_DEFAULT))
 
     def _obs_with_rtc(self, obs: dict, reason: str) -> dict:
@@ -367,7 +380,22 @@ class R1ProRosOpenPIClient(Node):
             if prefix_len == 0:
                 prev_left_over = None
 
-        inference_delay = self._estimate_rtc_inference_delay_steps()
+        planned_handoff_delay = 0
+        if (
+            reason.startswith("prefetch_at_")
+            and self.action_chunk_raw is not None
+        ):
+            # Async chunks are not promoted immediately when inference
+            # finishes. They are promoted at requery_steps, so RTC must align
+            # to that effective handoff point rather than latency alone.
+            planned_handoff_delay = max(
+                0,
+                int(self.args.requery_steps) - int(self.action_index),
+            )
+
+        inference_delay = self._estimate_rtc_inference_delay_steps(
+            minimum_delay_steps=planned_handoff_delay,
+        )
         obs_copy["rtc"] = {
             "enabled": True,
             "reason": reason,

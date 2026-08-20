@@ -724,26 +724,37 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             state,
         ) = self._preprocess_observation(observation, train=False)
 
-        prefix_embs_uncond, prefix_pad_masks_uncond, prefix_att_masks_uncond = (
-            self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-        )
-        prefix_att_2d_masks_uncond = make_att_2d_masks(
-            prefix_pad_masks_uncond, prefix_att_masks_uncond
-        )
-        prefix_position_ids_uncond = torch.cumsum(prefix_pad_masks_uncond, dim=1) - 1
-        prefix_att_2d_masks_4d_uncond = self._prepare_attention_masks_4d(
-            prefix_att_2d_masks_uncond
-        )
+        scale = float(self.config.cfgrl_guidance_scale)
+        skip_uncond_prefix = guidance_type != "no_guide" and scale == 1.0
 
         self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"
 
-        _, past_key_values_uncond = self.paligemma_with_expert.forward(
-            attention_mask=prefix_att_2d_masks_4d_uncond,
-            position_ids=prefix_position_ids_uncond,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs_uncond, None],
-            use_cache=True,
-        )
+        if skip_uncond_prefix:
+            # For guided inference with CFG scale=1, the unconditional
+            # velocity has zero coefficient, so its prefix/cache is unused.
+            prefix_pad_masks_uncond = None
+            past_key_values_uncond = None
+        else:
+            prefix_embs_uncond, prefix_pad_masks_uncond, prefix_att_masks_uncond = (
+                self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+            )
+            prefix_att_2d_masks_uncond = make_att_2d_masks(
+                prefix_pad_masks_uncond, prefix_att_masks_uncond
+            )
+            prefix_position_ids_uncond = (
+                torch.cumsum(prefix_pad_masks_uncond, dim=1) - 1
+            )
+            prefix_att_2d_masks_4d_uncond = self._prepare_attention_masks_4d(
+                prefix_att_2d_masks_uncond
+            )
+
+            _, past_key_values_uncond = self.paligemma_with_expert.forward(
+                attention_mask=prefix_att_2d_masks_4d_uncond,
+                position_ids=prefix_position_ids_uncond,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs_uncond, None],
+                use_cache=True,
+            )
 
         if guidance_type != "no_guide":
             if guidance_type == "positive":
@@ -764,7 +775,9 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             prefix_att_2d_masks_cond = make_att_2d_masks(
                 prefix_pad_masks_cond, prefix_att_masks_cond
             )
-            prefix_position_ids_cond = torch.cumsum(prefix_pad_masks_cond, dim=1) - 1
+            prefix_position_ids_cond = (
+                torch.cumsum(prefix_pad_masks_cond, dim=1) - 1
+            )
             prefix_att_2d_masks_4d_cond = self._prepare_attention_masks_4d(
                 prefix_att_2d_masks_cond
             )
@@ -787,17 +800,33 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
         while time >= -dt / 2:
             expanded_time = time.expand(bsize)
-            v_t_uncond = self.denoise_step(
-                state,
-                prefix_pad_masks_uncond,
-                past_key_values_uncond,
-                x_t,
-                expanded_time,
-            )
-
             if guidance_type == "no_guide":
-                v_t = v_t_uncond
+                v_t = self.denoise_step(
+                    state,
+                    prefix_pad_masks_uncond,
+                    past_key_values_uncond,
+                    x_t,
+                    expanded_time,
+                )
+            elif scale == 1.0:
+                # With CFG scale=1, (1-scale)*v_uncond + scale*v_cond
+                # reduces to v_cond. Skip the redundant unconditional
+                # denoiser forward while preserving CFG semantics.
+                v_t = self.denoise_step(
+                    state,
+                    prefix_pad_masks_cond,
+                    past_key_values_cond,
+                    x_t,
+                    expanded_time,
+                )
             else:
+                v_t_uncond = self.denoise_step(
+                    state,
+                    prefix_pad_masks_uncond,
+                    past_key_values_uncond,
+                    x_t,
+                    expanded_time,
+                )
                 v_t_cond = self.denoise_step(
                     state,
                     prefix_pad_masks_cond,
@@ -805,9 +834,7 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
                     x_t,
                     expanded_time,
                 )
-                v_t = (
-                    1 - self.config.cfgrl_guidance_scale
-                ) * v_t_uncond + self.config.cfgrl_guidance_scale * v_t_cond
+                v_t = (1.0 - scale) * v_t_uncond + scale * v_t_cond
 
             # New tensor assignment avoids autograd in-place mutation errors
             x_t = x_t + dt * v_t

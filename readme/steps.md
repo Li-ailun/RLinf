@@ -739,7 +739,7 @@ cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
 python myscripts/lerobots_tools/replay_recap_episode_visualizer.py \
-  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_rtc_new \
+  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_sync_no_rtc_exp3 \
   --episode-index 4 \
   --rate 1 \
   --dim 3

@@ -54,3 +54,184 @@ wandb/
 
 # Keep CMake package manifests
 !**/CMakeLists.txt
+
+# ============================================================
+# R1 Pro / RECAP local experiment artifacts
+# Keep source code in Git; keep large/local experiment data out.
+# ============================================================
+
+# ------------------------------------------------------------
+# Local datasets and rollout recordings
+# NOTE: this is root /datasets/, NOT rlinf/data/datasets/
+# ------------------------------------------------------------
+/datasets/
+
+# Generated experiment analysis/reports
+/analysis/
+
+# ------------------------------------------------------------
+# RTC experiment snapshots / local backups
+# Keep actual scripts under myscripts/, ignore generated copies
+# ------------------------------------------------------------
+/myscripts/RTC_backups/snapshots/
+*.bak
+*.bak_*
+*.backup
+*.orig
+*.rej
+
+# ------------------------------------------------------------
+# R1 Pro ROS2 build products
+# Keep r1pro_ros_ws/src/
+# ------------------------------------------------------------
+/r1pro_ros_ws/build/
+/r1pro_ros_ws/install/
+/r1pro_ros_ws/log/
+
+# ------------------------------------------------------------
+# Python environments / caches
+# ------------------------------------------------------------
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ------------------------------------------------------------
+# Training / inference runtime outputs
+# ------------------------------------------------------------
+/logs/
+/runs/
+/wandb/
+outputs/
+output/
+events.out.tfevents.*
+
+# ------------------------------------------------------------
+# Model checkpoints / large ML artifacts
+# ------------------------------------------------------------
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+
+# ------------------------------------------------------------
+# Robot recordings / large binary data
+# ------------------------------------------------------------
+*.mcap
+*.db3
+*.bag
+*.mp4
+*.avi
+*.mkv
+*.mov
+
+# ------------------------------------------------------------
+# Generated archives
+# ------------------------------------------------------------
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+
+# ------------------------------------------------------------
+# Temporary/editor files
+# ------------------------------------------------------------
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ============================================================
+# RLinf local/generated files
+# Goal: `git add .` should only pick up source/docs/configs.
+# ============================================================
+
+# -------------------- R1Pro experiment data ------------------
+# Root-level datasets only.
+# Does NOT affect rlinf/data/datasets/ source code.
+/datasets/
+
+# Generated analyses and plots
+/analysis/
+
+# -------------------- RTC backups ----------------------------
+/myscripts/RTC_backups/snapshots/
+*.bak
+*.bak_*
+*.backup
+*.orig
+*.rej
+
+# -------------------- ROS2 build outputs ---------------------
+/r1pro_ros_ws/build/
+/r1pro_ros_ws/install/
+/r1pro_ros_ws/log/
+
+# -------------------- Python environments/cache --------------
+/.venv/
+/venv/
+/env/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# -------------------- Runtime/training outputs ---------------
+/logs/
+/runs/
+/wandb/
+/outputs/
+/output/
+events.out.tfevents.*
+
+# -------------------- Model/checkpoint files -----------------
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+
+# -------------------- Robot/video/raw binary data ------------
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.mcap
+*.db3
+*.bag
+
+# -------------------- Large dataset formats ------------------
+*.parquet
+*.arrow
+*.h5
+*.hdf5
+
+# -------------------- Archives -------------------------------
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+
+# -------------------- Temporary/editor files -----------------
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

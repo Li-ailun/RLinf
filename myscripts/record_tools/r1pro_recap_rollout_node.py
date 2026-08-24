@@ -146,15 +146,6 @@ def _make_rollout_client_class(base_module):
             self._reset_override_active = False
             self._emergency_active = False
 
-            # EXP2: During Mode 0 the robot remains exclusively under VR
-            # control, while the normal async + RTC policy timeline continues
-            # virtually. Shadow policy actions are consumed only on the virtual
-            # timeline: they are never published and never recorded as behavior.
-            self._shadow_mode0_virtual_steps = 0
-            self._shadow_mode0_switches_at_takeover = 0
-            self._shadow_mode0_takeover_generation = None
-            self._shadow_mode0_last_status_ns = 0
-
             bridge_config = R1ProVRRosConfig(
                 gripper_target_type=args.gripper_target_type,
                 service_wait_seconds=float(mode_service_wait_seconds),
@@ -200,9 +191,7 @@ def _make_rollout_client_class(base_module):
             )
             self.get_logger().info(
                 "VR intervention: POLICY and intervention are each recorded at 15 Hz. "
-                "Mode-switch waiting intervals are not recorded. EXP2 shadow-RTC mode is active: "
-                "during Mode 0 VR remains the only physical controller while the normal async + RTC "
-                "policy timeline continues virtually without publishing or recording policy actions."
+                "Mode-switch waiting intervals are not recorded; policy inference/output stops in Mode 0."
             )
 
         # ------------------------------------------------------------------
@@ -214,56 +203,21 @@ def _make_rollout_client_class(base_module):
             self._control_phase = phase
             self.get_logger().info(f"[control] phase -> {phase.value}")
 
-        def _on_mode_transition(
-            self,
-            transition,
-            control_generation: int,
-        ) -> None:
-            """Change physical ownership without resetting the shadow RTC timeline."""
+        def _on_mode_transition(self, transition, control_generation: int) -> None:
+            """Pause recording at ownership edges; resume only on the new controller's first valid action."""
             now_ns = time.monotonic_ns()
-
+            # A policy chunk/query from the previous physical state must never survive
+            # a POLICY<->VR ownership change.  In-flight results become stale and no
+            # new policy inference is started while Mode 0 is requested.
+            self._invalidate_policy_state()
             if transition.takeover_started:
-                if (
-                    self.episode_writer.active
-                    and self.episode_controller.phase
-                    == EpisodePhase.RUNNING
-                ):
+                if self.episode_writer.active and self.episode_controller.phase == EpisodePhase.RUNNING:
                     self.episode_writer.note_intervention_request()
-
-                self._shadow_mode0_virtual_steps = 0
-                self._shadow_mode0_switches_at_takeover = int(
-                    self.async_switched_count
-                )
-                self._shadow_mode0_takeover_generation = int(
-                    control_generation
-                )
-
-                # Do not allow an old pre-VR published action to participate in
-                # optional publish smoothing or an emergency hold after VR has
-                # moved the physical robot. This does NOT alter action_chunk_raw
-                # or the RTC shadow trajectory.
-                if hasattr(self, "last_safe_action20"):
-                    self.last_safe_action20 = None
-
-                with self.async_lock:
-                    inflight = bool(self.async_inflight)
-                    ready = self.async_next_chunk is not None
-
-                self._set_control_phase(
-                    ControlPhase.WAITING_INTERVENTION
-                )
-
+                self._set_control_phase(ControlPhase.WAITING_INTERVENTION)
                 self.get_logger().info(
-                    f"[MODE 0][shadow-rtc] requested "
-                    f"generation={control_generation}; "
-                    "VR becomes the only physical action source, while "
-                    "policy async+RTC state is preserved and advanced virtually. "
-                    f"action_index={self.action_index}, "
-                    f"chunk_present={self.action_chunk_raw is not None}, "
-                    f"inflight={inflight}, ready={ready}. "
-                    "No shadow policy action will be published or recorded."
+                    f"[MODE 0] requested generation={control_generation}; policy output/inference stopped. "
+                    "Behavior recording waits for the first valid post-ACK intervention_action."
                 )
-
             elif transition.takeover_ended:
                 if self.episode_writer.active:
                     self.episode_writer.end_intervention_segment(
@@ -271,183 +225,10 @@ def _make_rollout_client_class(base_module):
                         finished_at_ns=time.time_ns(),
                         finished_monotonic_ns=now_ns,
                     )
-
-                with self.async_lock:
-                    inflight = bool(self.async_inflight)
-                    ready = self.async_next_chunk is not None
-
-                shadow_switches = max(
-                    0,
-                    int(self.async_switched_count)
-                    - int(self._shadow_mode0_switches_at_takeover),
-                )
-
-                self._set_control_phase(
-                    ControlPhase.WAITING_POLICY
-                )
-
+                self._set_control_phase(ControlPhase.WAITING_POLICY)
                 self.get_logger().info(
-                    f"[POLICY][shadow-rtc] requested "
-                    f"generation={control_generation}; "
-                    "intervention recording stopped. "
-                    "The existing shadow RTC timeline is preserved for "
-                    "direct policy resume. "
-                    f"virtual_steps={self._shadow_mode0_virtual_steps}, "
-                    f"rtc_switches={shadow_switches}, "
-                    f"action_index={self.action_index}, "
-                    f"chunk_present={self.action_chunk_raw is not None}, "
-                    f"inflight={inflight}, ready={ready}. "
-                    "Behavior recording waits for the first allowed "
-                    "policy action."
-                )
-
-        def _shadow_mode0_tick(self, obs: dict) -> None:
-            """Advance the normal async + RTC queue without publishing actions.
-
-            The virtual action index advances exactly once for each valid
-            15-Hz Mode0 behavior tick. Therefore the policy planner keeps the
-            same chunk/requery clock it would have had in POLICY mode, while
-            the physical robot is controlled only by intervention_action.
-            """
-
-            if not self.async_enabled or not self.rtc_enabled:
-                now_ns = time.monotonic_ns()
-                if (
-                    now_ns - self._shadow_mode0_last_status_ns
-                    >= 1_000_000_000
-                ):
-                    self._shadow_mode0_last_status_ns = now_ns
-                    self.get_logger().warning(
-                        "[shadow-rtc] EXP2 requires async RTC, but "
-                        f"async_enabled={self.async_enabled}, "
-                        f"rtc_enabled={self.rtc_enabled}; "
-                        "no shadow policy step was advanced."
-                    )
-                return
-
-            # Same initial-chunk behavior as normal async control, except
-            # there is no physical publish at the end of this method.
-            if self.action_chunk_raw is None:
-                if not self._promote_async_chunk_if_ready(
-                    "initial"
-                ):
-                    self._maybe_start_async_query(
-                        obs,
-                        "initial",
-                    )
-                    return
-
-            # Same 10-step async chunk replacement rule as POLICY mode.
-            if self.action_index >= self.args.requery_steps:
-                switched_before = int(
-                    self.async_switched_count
-                )
-
-                if not self._promote_async_chunk_if_ready(
-                    "requery_steps"
-                ):
-                    self.async_missed_requery_count += 1
-
-                    now_ns = time.monotonic_ns()
-                    if (
-                        now_ns - self._shadow_mode0_last_status_ns
-                        >= 1_000_000_000
-                    ):
-                        self._shadow_mode0_last_status_ns = now_ns
-
-                        with self.async_lock:
-                            inflight = bool(
-                                self.async_inflight
-                            )
-
-                        self.get_logger().warning(
-                            "[shadow-rtc] next RTC chunk not ready "
-                            "at virtual requery boundary; "
-                            f"continuing current shadow chunk at "
-                            f"index={self.action_index}, "
-                            f"inflight={inflight}, "
-                            f"misses={self.async_missed_requery_count}"
-                        )
-
-                elif (
-                    int(self.async_switched_count)
-                    != switched_before
-                ):
-                    self.get_logger().info(
-                        "[shadow-rtc] virtual RTC chunk switched: "
-                        f"action_index_reset={self.action_index}, "
-                        f"virtual_steps="
-                        f"{self._shadow_mode0_virtual_steps}"
-                    )
-
-            # Reuse the EXACT normal reason string so _obs_with_rtc()
-            # applies the same planned handoff-delay semantics:
-            #
-            #   action_index 6 -> query
-            #   action_index10 -> promote
-            #   inference_delay 4
-            #
-            if self.action_index >= self.args.async_prefetch_steps:
-                self._maybe_start_async_query(
-                    obs,
-                    f"prefetch_at_{self.action_index}",
-                )
-
-            # Extremely defensive horizon fallback. Normally requery_steps=10
-            # means this branch is never reached.
-            if self.action_index >= len(self.action_chunk_raw):
-                if self._promote_async_chunk_if_ready(
-                    "horizon_end"
-                ):
-                    pass
-                else:
-                    self._maybe_start_async_query(
-                        obs,
-                        "horizon_end_no_action",
-                    )
-
-                    now_ns = time.monotonic_ns()
-                    if (
-                        now_ns - self._shadow_mode0_last_status_ns
-                        >= 1_000_000_000
-                    ):
-                        self._shadow_mode0_last_status_ns = now_ns
-                        self.get_logger().warning(
-                            "[shadow-rtc] virtual action horizon "
-                            "exhausted; waiting for another policy "
-                            "chunk. Nothing is published."
-                        )
-                    return
-
-            # This is the key difference from normal _control_timer_async():
-            #
-            # normal POLICY:
-            #     action = chunk[index]
-            #     index += 1
-            #     _publish_one_action(action)
-            #
-            # Mode0 shadow RTC:
-            #     index += 1
-            #     NO publish
-            #     NO behavior recording
-            self.action_index += 1
-            self._shadow_mode0_virtual_steps += 1
-
-            if (
-                self._shadow_mode0_virtual_steps <= 3
-                or self._shadow_mode0_virtual_steps % 10 == 0
-            ):
-                with self.async_lock:
-                    inflight = bool(self.async_inflight)
-                    ready = self.async_next_chunk is not None
-
-                self.get_logger().info(
-                    "[shadow-rtc] virtual policy step consumed "
-                    "without publish: "
-                    f"virtual_steps="
-                    f"{self._shadow_mode0_virtual_steps}, "
-                    f"action_index={self.action_index}, "
-                    f"inflight={inflight}, ready={ready}"
+                    f"[POLICY] requested generation={control_generation}; intervention recording stopped. "
+                    "Behavior recording waits for the first fresh post-intervention policy action."
                 )
 
         def _record_intervention_cycle(
@@ -533,11 +314,6 @@ def _make_rollout_client_class(base_module):
                     control_generation=raw_generation,
                 ):
                     return
-                # EXP2: VR remains the sole physical and behavior action
-                # source. Advance the policy's virtual async+RTC timeline,
-                # but NEVER publish or record its shadow action.
-                self._shadow_mode0_tick(self._build_obs())
-
                 wrote = self._record_intervention_cycle(
                     now_ns=now_ns,
                     control_generation=raw_generation,
@@ -552,11 +328,9 @@ def _make_rollout_client_class(base_module):
                     control_generation=raw_generation,
                 ):
                     return
-                # EXP2: do not reset or replace the policy queue here.
-                # Mode0 has already advanced action_chunk_raw/action_index
-                # virtually with the normal async+RTC timing. The inherited
-                # controller now resumes physical publication from that exact
-                # live shadow RTC state.
+                # The previous policy chunk was invalidated on the mode edge.
+                # The inherited OpenPI/RTC loop may start/await a fresh query; until
+                # an action is actually published, no behavior frame is recorded.
                 super()._control_timer()
                 wrote = self.episode_writer.timeline_frame_count == before_count + 1
                 if not wrote:
@@ -1014,18 +788,13 @@ def _make_rollout_client_class(base_module):
 
         def _invalidate_policy_state(self) -> None:
             with self.async_lock:
-                self._minimum_valid_request_id = (
-                    self.async_started_count + 1
-                )
+                self._minimum_valid_request_id = self.async_started_count + 1
                 self.async_next_chunk = None
                 self.async_next_info = None
-
             self.action_chunk_raw = None
             self.action_index = 0
-
             if hasattr(self, "last_safe_action20"):
                 self.last_safe_action20 = None
-
             self._last_step_record = None
             self._last_policy_publish_succeeded = False
             self._last_policy_publish_monotonic_ns = None

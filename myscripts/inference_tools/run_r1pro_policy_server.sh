@@ -19,8 +19,7 @@ shift 2
 
 # R1 Pro validated inference defaults:
 # - component-level torch.compile accelerates both normal and RTC inference.
-# - user-supplied arguments are appended afterwards, so these defaults can
-#   still be explicitly overridden from the command line when debugging.
+# - user-supplied arguments are appended afterwards.
 DEFAULT_SERVER_ARGS=(
   --torch-compile-model-components
   --torch-compile-mode max-autotune

@@ -669,9 +669,8 @@ source .venv/bin/activate
 python myscripts/lerobots_tools/plot_recap_dataset_by_category.py \
   --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
   --out-dir /home/lixiang/PROJECT/RLinf/analysis/recap_round_001_action_report \
-  --interactive-only \
-  --interactive-default-group-size 1 \
-  --interactive-group-sizes 1,5,10,20 \
+  --plot-mode all \
+  --interactive-groups \
   --open-html
 ```
 
@@ -739,7 +738,7 @@ cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
 python myscripts/lerobots_tools/replay_recap_episode_visualizer.py \
-  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_sync_no_rtc_exp3 \
+  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
   --episode-index 4 \
   --rate 1 \
   --dim 3

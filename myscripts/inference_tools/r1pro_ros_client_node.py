@@ -169,6 +169,10 @@ class R1ProRosOpenPIClient(Node):
         self.async_next_retry_time = 0.0
         self.async_enabled = self.policy_mode == "server" and not args.sync_infer
         self.rtc_enabled = self.async_enabled and not args.disable_rtc
+        self.async_delay_crop_enabled = self.async_enabled and (
+            self.rtc_enabled
+            or bool(args.enable_async_delay_crop_without_rtc)
+        )
         self.rtc_latency_max_ms = (
             max(0, int(args.rtc_initial_inference_delay_steps)) / float(args.rate_hz) * 1000.0
         )
@@ -205,6 +209,7 @@ class R1ProRosOpenPIClient(Node):
             f"infer_mode={'async' if self.async_enabled else 'sync'}, "
             f"async_prefetch_steps={args.async_prefetch_steps}, "
             f"rtc_enabled={self.rtc_enabled}, "
+            f"async_delay_crop_enabled={self.async_delay_crop_enabled}, "
             f"rtc_execution_horizon={args.rtc_execution_horizon}, "
             f"rtc_max_guidance_weight={args.rtc_max_guidance_weight:.3f}, "
             f"rtc_schedule={args.rtc_prefix_attention_schedule}, "
@@ -623,7 +628,7 @@ class R1ProRosOpenPIClient(Node):
     ) -> np.ndarray:
         """Match LeRobot RTC ActionQueue.merge(...): discard actions elapsed during inference."""
 
-        if not self.rtc_enabled or old_action_index <= 0 or reason == "initial":
+        if not self.async_delay_crop_enabled or old_action_index <= 0 or reason == "initial":
             return new_chunk
 
         action_index_at_request = info.get("action_index_at_request")
@@ -637,7 +642,7 @@ class R1ProRosOpenPIClient(Node):
 
         cropped = new_chunk[clamped_delay:].copy()
         self.get_logger().info(
-            f"[rtc] action queue delay crop: real_delay={real_delay}, "
+            f"[{'rtc' if self.rtc_enabled else 'async-no-rtc'}] action queue delay crop: real_delay={real_delay}, "
             f"clamped_delay={clamped_delay}, action_index_at_request={action_index_at_request}, "
             f"old_action_index={old_action_index}, new_len={len(cropped)}"
         )
@@ -919,6 +924,15 @@ def parse_args():
     parser.add_argument("--sync-infer", action="store_true", help="Disable async inference and use the old blocking policy query path.")
     parser.add_argument("--async-prefetch-steps", type=int, default=6, help="Start the next background policy query after this many action steps from the current chunk.")
     parser.add_argument("--disable-rtc", action="store_true", help="Disable Real-Time Chunking fields sent to the OpenPI server.")
+    parser.add_argument(
+        "--enable-async-delay-crop-without-rtc",
+        action="store_true",
+        help=(
+            "Keep async queue-delay cropping even when RTC guidance is disabled. "
+            "This is intended for Exp4-style ablations that isolate RTC guidance "
+            "while preserving async promotion timing semantics."
+        ),
+    )
     parser.add_argument("--rtc-execution-horizon", type=int, default=10, help="RTC overlap horizon. Official LeRobot typical values are 8-12.")
     parser.add_argument("--rtc-max-guidance-weight", type=float, default=10.0, help="RTC max guidance weight. LeRobot recommends 10.0 for 10-step flow matching policies.")
     parser.add_argument("--rtc-prefix-attention-schedule", choices=["linear", "exp", "ones", "zeros"], default="exp", help="RTC prefix attention schedule. LeRobot recommends exp for getting started.")

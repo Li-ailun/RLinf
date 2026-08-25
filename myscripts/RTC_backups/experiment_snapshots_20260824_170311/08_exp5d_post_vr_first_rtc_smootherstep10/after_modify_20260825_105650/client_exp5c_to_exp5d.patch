@@ -1,0 +1,171 @@
+--- myscripts/inference_tools/r1pro_ros_client_node_exp5c_post_vr_smoothstep10.py	2026-08-25 10:29:49.549139316 +0800
++++ myscripts/inference_tools/r1pro_ros_client_node_exp5d_post_vr_smootherstep10.py	2026-08-25 10:56:50.293165969 +0800
+@@ -170,7 +170,7 @@
+         self.async_enabled = self.policy_mode == "server" and not args.sync_infer
+         self.rtc_enabled = self.async_enabled and not args.disable_rtc
+ 
+-        # EXP5-C ------------------------------------------------------------
++        # EXP5-D ------------------------------------------------------------
+         # One-shot 10-step cross-fade only for:
+         #     VR release -> fresh initial chunk -> first RTC handoff.
+         #
+@@ -609,7 +609,7 @@
+             reason=reason,
+         )
+ 
+-        # EXP5-C: a VR release first has to produce a fresh INITIAL chunk.
++        # EXP5-D: a VR release first has to produce a fresh INITIAL chunk.
+         # Only the RTC requery after that fresh chunk is eligible for the
+         # one-shot cross-fade.
+         if reason == "initial":
+@@ -673,7 +673,7 @@
+         return cropped
+ 
+     # ------------------------------------------------------------------
+-    # EXP5-C: post-VR first-RTC 10-step right-arm cross-fade
++    # EXP5-D: post-VR first-RTC 10-step right-arm cross-fade
+     # ------------------------------------------------------------------
+ 
+     def _exp5_arm_post_vr_first_rtc_crossfade(self) -> None:
+@@ -681,7 +681,7 @@
+         self.exp5_post_vr_crossfade_state = "await_initial"
+         self.exp5_post_vr_crossfade_arm_count += 1
+         self.get_logger().info(
+-            "[EXP5-C] armed after VR release: waiting for fresh initial chunk "
++            "[EXP5-D] armed after VR release: waiting for fresh initial chunk "
+             f"(arm_count={self.exp5_post_vr_crossfade_arm_count}, "
+             f"blend_steps={self.exp5_post_vr_crossfade_steps}, dims=right_arm[0:7])"
+         )
+@@ -691,7 +691,7 @@
+         self.exp5_post_vr_crossfade_state = "idle"
+         if previous != "idle":
+             self.get_logger().info(
+-                f"[EXP5-C] disarmed: previous_state={previous}, reason={reason}"
++                f"[EXP5-D] disarmed: previous_state={previous}, reason={reason}"
+             )
+ 
+     def _exp5_note_initial_chunk_promoted(self) -> None:
+@@ -701,7 +701,7 @@
+         if state == "await_initial":
+             self.exp5_post_vr_crossfade_state = "await_first_rtc"
+             self.get_logger().info(
+-                "[EXP5-C] fresh initial chunk promoted; "
++                "[EXP5-D] fresh initial chunk promoted; "
+                 "waiting for first post-VR RTC handoff"
+             )
+             return
+@@ -710,7 +710,7 @@
+             # A second INITIAL promotion before the expected first RTC means
+             # the original transition context is no longer trustworthy.
+             self.get_logger().warning(
+-                "[EXP5-C] unexpected second initial promotion before first RTC; "
++                "[EXP5-D] unexpected second initial promotion before first RTC; "
+                 "falling back to baseline behavior"
+             )
+             self.exp5_post_vr_crossfade_state = "idle"
+@@ -725,7 +725,7 @@
+         reason: str,
+     ) -> np.ndarray:
+         """
+-        EXP5-A one-shot handoff:
++        EXP5-D one-shot handoff:
+ 
+             old active plan: A10 ... A19
+             delay-cropped RTC plan: B4 ... B13
+@@ -756,7 +756,7 @@
+                 f"unexpected_query_reason:{query_reason}"
+             )
+             self.get_logger().warning(
+-                "[EXP5-C] first post-VR promotion was not produced by a prefetch "
++                "[EXP5-D] first post-VR promotion was not produced by a prefetch "
+                 "RTC query; using untouched baseline chunk"
+             )
+             return new_chunk
+@@ -766,7 +766,7 @@
+                 "rtc_not_confirmed"
+             )
+             self.get_logger().warning(
+-                "[EXP5-C] RTC is not enabled/confirmed; "
++                "[EXP5-D] RTC is not enabled/confirmed; "
+                 "using untouched baseline chunk"
+             )
+             return new_chunk
+@@ -799,7 +799,7 @@
+ 
+         if blend_steps < 2:
+             self.get_logger().warning(
+-                "[EXP5-C] insufficient aligned actions for cross-fade: "
++                "[EXP5-D] insufficient aligned actions for cross-fade: "
+                 f"requested={requested_steps}, available={blend_steps}; "
+                 "falling back to baseline chunk"
+             )
+@@ -807,7 +807,7 @@
+ 
+         if blend_steps < requested_steps:
+             self.get_logger().warning(
+-                "[EXP5-C] shortened cross-fade: "
++                "[EXP5-D] shortened cross-fade: "
+                 f"requested={requested_steps}, using={blend_steps}"
+             )
+ 
+@@ -820,25 +820,38 @@
+         #
+         # alpha=1 at the final transition step:
+         #     M9 = B13
+-        # EXP5-C SmoothStep schedule.
++        # EXP5-D Quintic SmootherStep schedule.
+         #
+-        # Keep exactly the same 10-step aligned trajectory and endpoints as
+-        # EXP5-A, but reduce alpha slope near the beginning and end:
++        #     alpha(u) = 10*u^3 - 15*u^4 + 6*u^5
+         #
+-        #     alpha(t) = 3*t^2 - 2*t^3
++        # It satisfies:
+         #
+-        # alpha(0)=0 -> first blended action remains old trajectory
+-        # alpha(1)=1 -> last blended action reaches new RTC trajectory
+-        t_values = np.linspace(
++        #     alpha(0)  = 0
++        #     alpha(1)  = 1
++        #     alpha'(0) = alpha'(1) = 0
++        #     alpha''(0)= alpha''(1)= 0
++        #
++        # Relative to cubic SmoothStep, this specifically reduces
++        # weight-rate and weight-acceleration changes near both
++        # endpoints while preserving the same aligned 10-step window.
++        u_values = np.linspace(
+             0.0,
+             1.0,
+             blend_steps,
+             dtype=np.float32,
+         )
++
+         alphas = (
+-            t_values * t_values
+-            * (3.0 - 2.0 * t_values)
+-        ).astype(np.float32, copy=False)
++            u_values * u_values * u_values
++            * (
++                10.0
++                - 15.0 * u_values
++                + 6.0 * u_values * u_values
++            )
++        ).astype(
++            np.float32,
++            copy=False,
++        )
+ 
+         previous_old = (
+             old_chunk[old_start - 1, 0:7].copy()
+@@ -887,9 +900,9 @@
+         )
+ 
+         self.get_logger().info(
+-            "[EXP5-C] APPLY post-VR first RTC crossfade: "
++            "[EXP5-D] APPLY post-VR first RTC crossfade: "
+             f"apply_count={self.exp5_post_vr_crossfade_apply_count}, "
+-            f"steps={blend_steps}, schedule=smoothstep, dims=right_arm[0:7], "
++            f"steps={blend_steps}, schedule=quintic_smootherstep, dims=right_arm[0:7], "
+             f"old_slice=[{old_start}:{old_start + blend_steps}], "
+             f"cropped_new_slice=[0:{blend_steps}], "
+             f"raw_new_slice={raw_new_slice}, "

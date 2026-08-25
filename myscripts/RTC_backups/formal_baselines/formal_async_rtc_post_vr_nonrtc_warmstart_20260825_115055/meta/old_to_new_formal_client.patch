@@ -1,0 +1,247 @@
+--- /home/lixiang/PROJECT/RLinf/myscripts/RTC_backups/formal_baselines/formal_async_rtc_post_vr_nonrtc_warmstart_20260825_115055/01_before_old_formal/files/myscripts/inference_tools/r1pro_ros_client_node.py	2026-08-20 12:12:00.929778829 +0800
++++ myscripts/inference_tools/r1pro_ros_client_node.py	2026-08-25 11:21:15.103883803 +0800
+@@ -178,6 +178,33 @@
+         # and disabling smoothing in that state makes real-robot motion worse.
+         self.rtc_server_confirmed = False
+         self.rtc_server_warning_printed = False
++
++        # EXP6-A ------------------------------------------------------------
++        #
++        # VR release:
++        #     await_initial
++        #
++        # fresh initial chunk promoted:
++        #     skip_next_prefetch
++        #
++        # first post-VR NON-RTC replan promoted:
++        #     await_first_rtc_prefetch
++        #
++        # first RTC replan promoted:
++        #     idle
++        #
++        # The global rtc_enabled flag NEVER changes.  Only the RTC payload for
++        # one post-VR prefetch request is suppressed.  This is important
++        # because baseline queue-delay crop must remain active.
++        self.exp6a_post_vr_rtc_state = "idle"
++        self.exp6a_arm_count = 0
++        self.exp6a_skip_request_count = 0
++        self.exp6a_completed_count = 0
++
++        # request_id -> whether that request actually carried obs["rtc"]
++        self._exp6a_query_rtc_sent = {}
++        # ------------------------------------------------------------------
++
+         self.client_smoothing_allowed = True
+         self.smoothing_enabled = (not args.disable_action_smoothing) and self.client_smoothing_allowed
+         self.smooth_transition_steps = max(0, int(args.smooth_transition_steps))
+@@ -367,6 +394,29 @@
+ 
+     def _obs_with_rtc(self, obs: dict, reason: str) -> dict:
+         obs_copy = self._copy_obs(obs)
++
++        # EXP6-A:
++        # After a real VR release and a fresh INITIAL chunk, suppress RTC
++        # guidance for the FIRST prefetch only.
++        #
++        # The query still happens at async_prefetch_steps=6.  Only obs["rtc"]
++        # is omitted, so the server performs an ordinary fresh inference.
++        if (
++            self.exp6a_post_vr_rtc_state == "skip_next_prefetch"
++            and reason.startswith("prefetch_at_")
++        ):
++            self.exp6a_skip_request_count += 1
++
++            self.get_logger().info(
++                "[EXP6-A] SKIP RTC for first post-VR prefetch: "
++                f"skip_request_count={self.exp6a_skip_request_count}, "
++                f"reason={reason}, "
++                f"action_index={self.action_index}; "
++                "request remains async and baseline queue-delay crop remains enabled"
++            )
++
++            return obs_copy
++
+         if not self.rtc_enabled:
+             return obs_copy
+ 
+@@ -522,6 +572,26 @@
+             request_id = self.async_started_count
+             action_index_at_request = int(self.action_index)
+         obs_copy = self._obs_with_rtc(obs, reason)
++
++        rtc_request_sent = bool(
++            "rtc" in obs_copy
++            and isinstance(obs_copy.get("rtc"), dict)
++            and bool(obs_copy["rtc"].get("enabled", False))
++        )
++
++        self._exp6a_query_rtc_sent[int(request_id)] = rtc_request_sent
++
++        if (
++            self.exp6a_post_vr_rtc_state == "await_first_rtc_prefetch"
++            and reason.startswith("prefetch_at_")
++            and rtc_request_sent
++        ):
++            self.get_logger().info(
++                "[EXP6-A] FIRST RTC query after skipped non-RTC cycle: "
++                f"reason={reason}, "
++                f"action_index_at_request={action_index_at_request}"
++            )
++
+         worker = threading.Thread(
+             target=self._async_query_worker,
+             args=(request_id, obs_copy, reason, action_index_at_request),
+@@ -601,6 +671,12 @@
+             reason=reason,
+         )
+         self.action_index = 0
++
++        self._exp6a_note_promoted_chunk(
++            reason=reason,
++            info=info,
++        )
++
+         msg = (
+             f"[async] switched to ready chunk #{switch_count}: "
+             f"reason={reason}, source_query={info.get('request_id')}, "
+@@ -643,6 +719,140 @@
+         )
+         return cropped
+ 
++    # ------------------------------------------------------------------
++    # EXP6-A: skip first post-VR RTC request
++    # ------------------------------------------------------------------
++
++    def _exp6a_arm_post_vr_skip_first_rtc(self) -> None:
++        """
++        Arm EXP6-A after a real VR -> POLICY handback.
++
++        The fresh INITIAL policy chunk is still generated normally.
++        Its first prefetch will be ordinary non-RTC inference.
++        """
++        self.exp6a_post_vr_rtc_state = "await_initial"
++        self.exp6a_arm_count += 1
++        self._exp6a_query_rtc_sent.clear()
++
++        self.get_logger().info(
++            "[EXP6-A] armed after VR release: "
++            "waiting for fresh initial chunk; "
++            f"arm_count={self.exp6a_arm_count}"
++        )
++
++        if not self.rtc_server_confirmed:
++            self.get_logger().warning(
++                "[EXP6-A] armed before RTC server confirmation. "
++                "For the cleanest experiment, VR intervention should occur "
++                "after normal baseline RTC has already been confirmed."
++            )
++
++    def _exp6a_disarm_post_vr_skip_first_rtc(
++        self,
++        reason: str,
++    ) -> None:
++        previous = self.exp6a_post_vr_rtc_state
++        self.exp6a_post_vr_rtc_state = "idle"
++        self._exp6a_query_rtc_sent.clear()
++
++        if previous != "idle":
++            self.get_logger().info(
++                "[EXP6-A] disarmed: "
++                f"previous_state={previous}, reason={reason}"
++            )
++
++    def _exp6a_note_promoted_chunk(
++        self,
++        *,
++        reason: str,
++        info: dict,
++    ) -> None:
++        """
++        Advance EXP6-A only when the corresponding query is actually promoted.
++
++        This deliberately avoids consuming the one-shot state merely because a
++        query was started.  If a query fails and is retried, the first successful
++        post-VR prefetch is still the one that is executed without RTC.
++        """
++        request_id = info.get("request_id")
++
++        rtc_sent = None
++
++        if request_id is not None:
++            rtc_sent = self._exp6a_query_rtc_sent.pop(
++                int(request_id),
++                None,
++            )
++
++        state = self.exp6a_post_vr_rtc_state
++
++        # Fresh INITIAL chunk after VR handback.
++        if reason == "initial":
++            if state == "await_initial":
++                self.exp6a_post_vr_rtc_state = "skip_next_prefetch"
++
++                self.get_logger().info(
++                    "[EXP6-A] fresh initial chunk promoted; "
++                    "next post-VR prefetch will be NON-RTC"
++                )
++
++            elif state in (
++                "skip_next_prefetch",
++                "await_first_rtc_prefetch",
++            ):
++                self.get_logger().warning(
++                    "[EXP6-A] unexpected second INITIAL promotion while "
++                    f"state={state}; abandoning pending EXP6-A sequence"
++                )
++                self.exp6a_post_vr_rtc_state = "idle"
++
++            return
++
++        if reason != "requery_steps":
++            return
++
++        # First post-VR prefetch: RTC must have been suppressed.
++        if state == "skip_next_prefetch":
++            if rtc_sent is False:
++                self.exp6a_post_vr_rtc_state = "await_first_rtc_prefetch"
++
++                self.get_logger().info(
++                    "[EXP6-A] NON-RTC replan promoted at first post-VR "
++                    "handoff; next prefetch will be the FIRST RTC query. "
++                    f"source_query={request_id}, "
++                    f"action_index_at_request="
++                    f"{info.get('action_index_at_request')}"
++                )
++            else:
++                self.get_logger().warning(
++                    "[EXP6-A] expected first post-VR requery to be NON-RTC, "
++                    f"but rtc_sent={rtc_sent}; abandoning EXP6-A sequence"
++                )
++                self.exp6a_post_vr_rtc_state = "idle"
++
++            return
++
++        # Next requery is the first RTC-guided chunk after the skipped cycle.
++        if state == "await_first_rtc_prefetch":
++            if rtc_sent is True:
++                self.exp6a_post_vr_rtc_state = "idle"
++                self.exp6a_completed_count += 1
++
++                self.get_logger().info(
++                    "[EXP6-A] FIRST RTC replan promoted after one NON-RTC "
++                    "cycle; returning to untouched steady RTC baseline. "
++                    f"completed_count={self.exp6a_completed_count}, "
++                    f"source_query={request_id}, "
++                    f"action_index_at_request="
++                    f"{info.get('action_index_at_request')}"
++                )
++            else:
++                self.get_logger().warning(
++                    "[EXP6-A] expected first RTC requery after skipped cycle, "
++                    f"but rtc_sent={rtc_sent}; abandoning EXP6-A sequence"
++                )
++                self.exp6a_post_vr_rtc_state = "idle"
++
+     def _json_safe_rtc(self, rtc: dict | None) -> dict | None:
+         if not rtc:
+             return None

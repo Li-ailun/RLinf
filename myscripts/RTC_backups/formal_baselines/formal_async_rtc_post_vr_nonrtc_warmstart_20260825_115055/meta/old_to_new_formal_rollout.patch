@@ -1,0 +1,27 @@
+--- /home/lixiang/PROJECT/RLinf/myscripts/RTC_backups/formal_baselines/formal_async_rtc_post_vr_nonrtc_warmstart_20260825_115055/01_before_old_formal/files/myscripts/record_tools/r1pro_recap_rollout_node.py	2026-08-19 17:46:46.475936549 +0800
++++ myscripts/record_tools/r1pro_recap_rollout_node.py	2026-08-25 11:50:56.057251074 +0800
+@@ -211,6 +211,11 @@
+             # new policy inference is started while Mode 0 is requested.
+             self._invalidate_policy_state()
+             if transition.takeover_started:
++                # EXP6-A: entering VR invalidates any unfinished diagnostic
++                # sequence from the previous ownership period.
++                self._exp6a_disarm_post_vr_skip_first_rtc(
++                    "vr_takeover_started"
++                )
+                 if self.episode_writer.active and self.episode_controller.phase == EpisodePhase.RUNNING:
+                     self.episode_writer.note_intervention_request()
+                 self._set_control_phase(ControlPhase.WAITING_INTERVENTION)
+@@ -219,6 +224,12 @@
+                     "Behavior recording waits for the first valid post-ACK intervention_action."
+                 )
+             elif transition.takeover_ended:
++                # EXP6-A:
++                # baseline invalidation above already removed the old policy
++                # chunk/query.  Arm only now so the following fresh INITIAL
++                # chunk belongs to the new physical state.
++                self._exp6a_arm_post_vr_skip_first_rtc()
++
+                 if self.episode_writer.active:
+                     self.episode_writer.end_intervention_segment(
+                         reason="vr_release_requested",

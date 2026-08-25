@@ -1,0 +1,45 @@
+--- myscripts/record_tools/r1pro_recap_rollout_node.py	2026-08-19 17:46:46.475936549 +0800
++++ myscripts/record_tools/r1pro_recap_rollout_exp6a_post_vr_skip_first_rtc.py	2026-08-25 11:21:15.103883803 +0800
+@@ -45,7 +45,7 @@
+     inference_dir = repo_root / "myscripts/inference_tools"
+     client_package = repo_root / "packages/openpi-client/src"
+ 
+-    client_path = inference_dir / "r1pro_ros_client_node.py"
++    client_path = inference_dir / "r1pro_ros_client_node_exp6a_post_vr_skip_first_rtc.py"
+     if not client_path.is_file():
+         raise FileNotFoundError(f"R1 Pro ROS client not found: {client_path}")
+ 
+@@ -54,7 +54,7 @@
+         if path_str not in sys.path:
+             sys.path.insert(0, path_str)
+ 
+-    import r1pro_ros_client_node
++    import r1pro_ros_client_node_exp6a_post_vr_skip_first_rtc as r1pro_ros_client_node
+ 
+     return r1pro_ros_client_node
+ 
+@@ -211,6 +211,11 @@
+             # new policy inference is started while Mode 0 is requested.
+             self._invalidate_policy_state()
+             if transition.takeover_started:
++                # EXP6-A: entering VR invalidates any unfinished diagnostic
++                # sequence from the previous ownership period.
++                self._exp6a_disarm_post_vr_skip_first_rtc(
++                    "vr_takeover_started"
++                )
+                 if self.episode_writer.active and self.episode_controller.phase == EpisodePhase.RUNNING:
+                     self.episode_writer.note_intervention_request()
+                 self._set_control_phase(ControlPhase.WAITING_INTERVENTION)
+@@ -219,6 +224,12 @@
+                     "Behavior recording waits for the first valid post-ACK intervention_action."
+                 )
+             elif transition.takeover_ended:
++                # EXP6-A:
++                # baseline invalidation above already removed the old policy
++                # chunk/query.  Arm only now so the following fresh INITIAL
++                # chunk belongs to the new physical state.
++                self._exp6a_arm_post_vr_skip_first_rtc()
++
+                 if self.episode_writer.active:
+                     self.episode_writer.end_intervention_segment(
+                         reason="vr_release_requested",

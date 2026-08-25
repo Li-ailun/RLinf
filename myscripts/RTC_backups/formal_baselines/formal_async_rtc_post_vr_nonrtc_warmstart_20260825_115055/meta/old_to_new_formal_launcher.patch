@@ -1,0 +1,11 @@
+--- /home/lixiang/PROJECT/RLinf/myscripts/RTC_backups/formal_baselines/formal_async_rtc_post_vr_nonrtc_warmstart_20260825_115055/01_before_old_formal/files/myscripts/record_tools/run_r1pro_recap_rollout.sh	2026-08-19 17:53:02.729743717 +0800
++++ myscripts/record_tools/run_r1pro_recap_rollout.sh	2026-08-25 11:50:56.074250899 +0800
+@@ -31,7 +31,7 @@
+ 
+ exec "${ROS_PYTHON}" \
+   "${REPO_ROOT}/myscripts/record_tools/r1pro_recap_rollout_node.py" \
+-  --rollout-root "${ROLLOUT_ROOT:-${REPO_ROOT}/datasets/r1pro_recap}" \
++  --rollout-root "${ROLLOUT_ROOT:-${REPO_ROOT}/datasets/r1pro_recap_formal_async_rtc_warmstart}" \
+   --host "${HOST:-127.0.0.1}" \
+   --port "${PORT:-8000}" \
+   --rate-hz "${RATE_HZ:-15}" \

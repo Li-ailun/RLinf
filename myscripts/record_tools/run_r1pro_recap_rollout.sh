@@ -31,7 +31,7 @@ export PYTHONPATH="${REPO_ROOT}/packages/openpi-client/src:${REPO_ROOT}/myscript
 
 exec "${ROS_PYTHON}" \
   "${REPO_ROOT}/myscripts/record_tools/r1pro_recap_rollout_node.py" \
-  --rollout-root "${ROLLOUT_ROOT:-${REPO_ROOT}/datasets/r1pro_recap}" \
+  --rollout-root "${ROLLOUT_ROOT:-${REPO_ROOT}/datasets/r1pro_recap_formal_async_rtc_warmstart}" \
   --host "${HOST:-127.0.0.1}" \
   --port "${PORT:-8000}" \
   --rate-hz "${RATE_HZ:-15}" \

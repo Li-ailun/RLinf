@@ -211,6 +211,11 @@ def _make_rollout_client_class(base_module):
             # new policy inference is started while Mode 0 is requested.
             self._invalidate_policy_state()
             if transition.takeover_started:
+                # EXP6-A: entering VR invalidates any unfinished diagnostic
+                # sequence from the previous ownership period.
+                self._exp6a_disarm_post_vr_skip_first_rtc(
+                    "vr_takeover_started"
+                )
                 if self.episode_writer.active and self.episode_controller.phase == EpisodePhase.RUNNING:
                     self.episode_writer.note_intervention_request()
                 self._set_control_phase(ControlPhase.WAITING_INTERVENTION)
@@ -219,6 +224,12 @@ def _make_rollout_client_class(base_module):
                     "Behavior recording waits for the first valid post-ACK intervention_action."
                 )
             elif transition.takeover_ended:
+                # EXP6-A:
+                # baseline invalidation above already removed the old policy
+                # chunk/query.  Arm only now so the following fresh INITIAL
+                # chunk belongs to the new physical state.
+                self._exp6a_arm_post_vr_skip_first_rtc()
+
                 if self.episode_writer.active:
                     self.episode_writer.end_intervention_segment(
                         reason="vr_release_requested",

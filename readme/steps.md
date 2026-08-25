@@ -231,7 +231,7 @@ cd /home/lixiang/PROJECT/RLinf
 PROMPT="hang the wire stripper on the wall hook" \
 bash myscripts/record_tools/run_r1pro_recap_rollout.sh \
   --execute \
-  --round-id 1 \
+  --round-id 2 \
   --policy-id pi05_r1pro_finetune_2500
 ```
 
@@ -558,7 +558,7 @@ cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
 python myscripts/record_tools/finalize_lerobot_dataset.py \
-  --input /home/lixiang/PROJECT/RLinf/datasets/r1pro_recap/round_001/accepted \
+  --input /home/lixiang/PROJECT/RLinf/datasets/r1pro_recap/round_002/accepted \
   --output /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
   --repo-id lixiang/r1pro_recap_round_001_mixed \
   --fps 15
@@ -667,8 +667,8 @@ cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
 python myscripts/lerobots_tools/plot_recap_dataset_by_category.py \
-  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_001_mixed \
-  --out-dir /home/lixiang/PROJECT/RLinf/analysis/recap_round_001_action_report \
+  --root /home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_002_mixed \
+  --out-dir /home/lixiang/PROJECT/RLinf/analysis/recap_round_002_action_report \
   --plot-mode all \
   --interactive-groups \
   --open-html

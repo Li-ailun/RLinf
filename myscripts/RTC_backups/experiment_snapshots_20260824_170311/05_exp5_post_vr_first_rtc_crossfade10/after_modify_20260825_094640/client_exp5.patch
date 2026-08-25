@@ -1,0 +1,269 @@
+--- myscripts/inference_tools/r1pro_ros_client_node.py	2026-08-20 12:12:00.929778829 +0800
++++ myscripts/inference_tools/r1pro_ros_client_node_exp5_post_vr_crossfade10.py	2026-08-25 09:46:06.022876298 +0800
+@@ -169,6 +169,20 @@
+         self.async_next_retry_time = 0.0
+         self.async_enabled = self.policy_mode == "server" and not args.sync_infer
+         self.rtc_enabled = self.async_enabled and not args.disable_rtc
++
++        # EXP5-A ------------------------------------------------------------
++        # One-shot 10-step cross-fade only for:
++        #     VR release -> fresh initial chunk -> first RTC handoff.
++        #
++        # This is intentionally independent of the legacy client/publish
++        # smoothing paths.  Normal episode start and steady-state RTC retain
++        # baseline behavior.
++        self.exp5_post_vr_crossfade_steps = 10
++        self.exp5_post_vr_crossfade_state = "idle"
++        self.exp5_post_vr_crossfade_arm_count = 0
++        self.exp5_post_vr_crossfade_apply_count = 0
++        # ------------------------------------------------------------------
++
+         self.rtc_latency_max_ms = (
+             max(0, int(args.rtc_initial_inference_delay_steps)) / float(args.rate_hz) * 1000.0
+         )
+@@ -594,6 +608,21 @@
+             info=info,
+             reason=reason,
+         )
++
++        # EXP5-A: a VR release first has to produce a fresh INITIAL chunk.
++        # Only the RTC requery after that fresh chunk is eligible for the
++        # one-shot cross-fade.
++        if reason == "initial":
++            self._exp5_note_initial_chunk_promoted()
++
++        new_chunk = self._apply_exp5_post_vr_first_rtc_crossfade(
++            old_chunk=old_chunk,
++            old_action_index=old_action_index,
++            new_chunk=new_chunk,
++            info=info,
++            reason=reason,
++        )
++
+         self.action_chunk_raw = self._smooth_chunk_transition(
+             old_chunk=old_chunk,
+             old_action_index=old_action_index,
+@@ -643,6 +672,223 @@
+         )
+         return cropped
+ 
++    # ------------------------------------------------------------------
++    # EXP5-A: post-VR first-RTC 10-step right-arm cross-fade
++    # ------------------------------------------------------------------
++
++    def _exp5_arm_post_vr_first_rtc_crossfade(self) -> None:
++        """Arm one EXP5 transition after a real VR -> POLICY ownership edge."""
++        self.exp5_post_vr_crossfade_state = "await_initial"
++        self.exp5_post_vr_crossfade_arm_count += 1
++        self.get_logger().info(
++            "[EXP5] armed after VR release: waiting for fresh initial chunk "
++            f"(arm_count={self.exp5_post_vr_crossfade_arm_count}, "
++            f"blend_steps={self.exp5_post_vr_crossfade_steps}, dims=right_arm[0:7])"
++        )
++
++    def _exp5_disarm_post_vr_first_rtc_crossfade(self, reason: str) -> None:
++        previous = self.exp5_post_vr_crossfade_state
++        self.exp5_post_vr_crossfade_state = "idle"
++        if previous != "idle":
++            self.get_logger().info(
++                f"[EXP5] disarmed: previous_state={previous}, reason={reason}"
++            )
++
++    def _exp5_note_initial_chunk_promoted(self) -> None:
++        """Confirm that the post-VR fresh non-RTC chunk became active."""
++        state = self.exp5_post_vr_crossfade_state
++
++        if state == "await_initial":
++            self.exp5_post_vr_crossfade_state = "await_first_rtc"
++            self.get_logger().info(
++                "[EXP5] fresh initial chunk promoted; "
++                "waiting for first post-VR RTC handoff"
++            )
++            return
++
++        if state == "await_first_rtc":
++            # A second INITIAL promotion before the expected first RTC means
++            # the original transition context is no longer trustworthy.
++            self.get_logger().warning(
++                "[EXP5] unexpected second initial promotion before first RTC; "
++                "falling back to baseline behavior"
++            )
++            self.exp5_post_vr_crossfade_state = "idle"
++
++    def _apply_exp5_post_vr_first_rtc_crossfade(
++        self,
++        *,
++        old_chunk: np.ndarray | None,
++        old_action_index: int,
++        new_chunk: np.ndarray,
++        info: dict,
++        reason: str,
++    ) -> np.ndarray:
++        """
++        EXP5-A one-shot handoff:
++
++            old active plan: A10 ... A19
++            delay-cropped RTC plan: B4 ... B13
++
++        for the usual:
++            request_index=6
++            old_action_index=10
++            real_delay=4
++
++        Only right-arm dimensions [0:7] are blended.
++
++        The returned blended trajectory becomes action_chunk_raw, so both
++        robot execution and the next RTC prefix see the SAME active plan.
++        """
++
++        if self.exp5_post_vr_crossfade_state != "await_first_rtc":
++            return new_chunk
++
++        # INITIAL promotion is what moves await_initial -> await_first_rtc.
++        # The cross-fade itself must occur only on the subsequent baseline
++        # requery handoff.
++        if reason != "requery_steps":
++            return new_chunk
++
++        query_reason = str(info.get("reason", ""))
++        if not query_reason.startswith("prefetch_at_"):
++            self._exp5_disarm_post_vr_first_rtc_crossfade(
++                f"unexpected_query_reason:{query_reason}"
++            )
++            self.get_logger().warning(
++                "[EXP5] first post-VR promotion was not produced by a prefetch "
++                "RTC query; using untouched baseline chunk"
++            )
++            return new_chunk
++
++        if not self.rtc_enabled or not self.rtc_server_confirmed:
++            self._exp5_disarm_post_vr_first_rtc_crossfade(
++                "rtc_not_confirmed"
++            )
++            self.get_logger().warning(
++                "[EXP5] RTC is not enabled/confirmed; "
++                "using untouched baseline chunk"
++            )
++            return new_chunk
++
++        if old_chunk is None:
++            self._exp5_disarm_post_vr_first_rtc_crossfade(
++                "old_chunk_missing"
++            )
++            return new_chunk
++
++        old_chunk = validate_action_chunk(old_chunk)
++        blended_chunk = validate_action_chunk(new_chunk).copy()
++
++        old_start = int(old_action_index)
++        requested_steps = int(self.exp5_post_vr_crossfade_steps)
++
++        remaining_old = max(0, len(old_chunk) - old_start)
++        available_new = len(blended_chunk)
++
++        blend_steps = min(
++            requested_steps,
++            remaining_old,
++            available_new,
++        )
++
++        # Consume the one-shot at this first RTC handoff regardless of whether
++        # enough samples are available.  We must never accidentally apply it to
++        # some later steady-state RTC boundary.
++        self.exp5_post_vr_crossfade_state = "idle"
++
++        if blend_steps < 2:
++            self.get_logger().warning(
++                "[EXP5] insufficient aligned actions for cross-fade: "
++                f"requested={requested_steps}, available={blend_steps}; "
++                "falling back to baseline chunk"
++            )
++            return blended_chunk
++
++        if blend_steps < requested_steps:
++            self.get_logger().warning(
++                "[EXP5] shortened cross-fade: "
++                f"requested={requested_steps}, using={blend_steps}"
++            )
++
++        # new_chunk has ALREADY passed through _apply_rtc_queue_delay().
++        # Thus new index 0 is time-aligned with old_chunk[old_action_index].
++        #
++        # alpha=0 at the first transition step:
++        #     M0 = A10
++        # so A9 -> M0 remains the original fresh-policy A9 -> A10 motion.
++        #
++        # alpha=1 at the final transition step:
++        #     M9 = B13
++        alphas = np.linspace(
++            0.0,
++            1.0,
++            blend_steps,
++            dtype=np.float32,
++        )
++
++        previous_old = (
++            old_chunk[old_start - 1, 0:7].copy()
++            if old_start > 0
++            else None
++        )
++        original_new_first = blended_chunk[0, 0:7].copy()
++
++        for i, alpha in enumerate(alphas):
++            old_right = old_chunk[old_start + i, 0:7]
++            new_right = blended_chunk[i, 0:7].copy()
++
++            blended_chunk[i, 0:7] = (
++                (1.0 - float(alpha)) * old_right
++                + float(alpha) * new_right
++            )
++
++        self.exp5_post_vr_crossfade_apply_count += 1
++
++        request_index = info.get("action_index_at_request")
++        if request_index is None:
++            real_delay = None
++            raw_new_start = None
++        else:
++            real_delay = max(
++                0,
++                int(old_action_index) - int(request_index),
++            )
++            raw_new_start = real_delay
++
++        if previous_old is not None:
++            baseline_first_jump = float(
++                np.linalg.norm(original_new_first - previous_old)
++            )
++            exp5_first_jump = float(
++                np.linalg.norm(blended_chunk[0, 0:7] - previous_old)
++            )
++        else:
++            baseline_first_jump = float("nan")
++            exp5_first_jump = float("nan")
++
++        raw_new_slice = (
++            "unknown"
++            if raw_new_start is None
++            else f"[{raw_new_start}:{raw_new_start + blend_steps}]"
++        )
++
++        self.get_logger().info(
++            "[EXP5] APPLY post-VR first RTC crossfade: "
++            f"apply_count={self.exp5_post_vr_crossfade_apply_count}, "
++            f"steps={blend_steps}, dims=right_arm[0:7], "
++            f"old_slice=[{old_start}:{old_start + blend_steps}], "
++            f"cropped_new_slice=[0:{blend_steps}], "
++            f"raw_new_slice={raw_new_slice}, "
++            f"request_index={request_index}, "
++            f"old_action_index={old_action_index}, "
++            f"real_delay={real_delay}, "
++            f"baseline_first_jump={baseline_first_jump:.6f}, "
++            f"exp5_first_jump={exp5_first_jump:.6f}"
++        )
++
++        return blended_chunk
++
+     def _json_safe_rtc(self, rtc: dict | None) -> dict | None:
+         if not rtc:
+             return None

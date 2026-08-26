@@ -213,6 +213,62 @@ class R1ProRosOpenPIClient(Node):
         self.publish_smooth_mask = DELTA_ACTION_MASK.copy()
         self.publish_smooth_alpha = float(np.clip(args.publish_smooth_alpha, 0.0, 1.0))
 
+        # GRIPPER-DEBOUNCE7 ---------------------------------------------------
+        # Gripper stabilization is deliberately independent from arm/torso
+        # SmoothStep + EMA.  Default OFF preserves the sealed formal baseline.
+        self.gripper_stabilizer_enabled = bool(args.enable_gripper_stabilizer)
+        self.gripper_debounce_steps = max(1, int(args.gripper_debounce_steps))
+        self.gripper_reversal_lock_steps = max(
+            0,
+            int(args.gripper_reversal_lock_steps),
+        )
+        self.gripper_low_threshold = float(args.gripper_low_threshold)
+        self.gripper_high_threshold = float(args.gripper_high_threshold)
+
+        if self.gripper_low_threshold >= self.gripper_high_threshold:
+            raise ValueError(
+                "gripper-low-threshold must be smaller than "
+                "gripper-high-threshold"
+            )
+
+        # 0 = LOW, 1 = HIGH, None = not initialized yet.
+        # Right/left grippers are completely independent.
+        self._gripper_latched_state = {
+            "right": None,
+            "left": None,
+        }
+        self._gripper_pending_state = {
+            "right": None,
+            "left": None,
+        }
+        self._gripper_pending_count = {
+            "right": 0,
+            "left": 0,
+        }
+
+        # Number of future POLICY frames during which an opposite
+        # gripper state is forbidden from accumulating debounce count.
+        self._gripper_lock_remaining = {
+            "right": 0,
+            "left": 0,
+        }
+
+        self._gripper_hold_value = {
+            "right": None,
+            "left": None,
+        }
+
+        # Used to detect episode/intervention pauses. Normal policy execution
+        # is 15 Hz, so a >1 s gap is an unambiguous discontinuity.
+        self._gripper_last_policy_publish_time = None
+
+        # When VR hands control back to POLICY, the stabilizer is explicitly
+        # re-anchored from physical gripper feedback. The first policy frame
+        # must not immediately treat that re-anchor as a generic long-gap
+        # reset and erase the freshly installed reversal lock.
+        self._gripper_skip_gap_reset_once = False
+        # --------------------------------------------------------------------
+
         self.record_writer = None
         self.record_dir = None
         if args.record_debug:
@@ -223,6 +279,17 @@ class R1ProRosOpenPIClient(Node):
             self.get_logger().info(f"Debug recording enabled: {self.record_dir}")
 
         self._create_ros_io()
+
+        if self.gripper_stabilizer_enabled:
+            self.get_logger().info(
+                "[gripper-stabilizer] ENABLED: "
+                f"debounce_steps={self.gripper_debounce_steps}, "
+                f"reversal_lock_steps={self.gripper_reversal_lock_steps}, "
+                f"low_threshold={self.gripper_low_threshold:.3f}, "
+                f"high_threshold={self.gripper_high_threshold:.3f}, "
+                "dims=right_gripper(7)+left_gripper(15)"
+            )
+
         self.timer = self.create_timer(1.0 / float(args.rate_hz), self._control_timer)
 
         self.get_logger().info("R1Pro ROS OpenPI client initialized.")
@@ -734,6 +801,14 @@ class R1ProRosOpenPIClient(Node):
         self.exp6a_arm_count += 1
         self._exp6a_query_rtc_sent.clear()
 
+        # GRIPPER-DEBOUNCE7:
+        # VR commands bypass this policy-side stabilizer completely.
+        # On VR -> POLICY handback, discard any pre-intervention candidate
+        # history and re-anchor the latch to current physical feedback.
+        self._reset_gripper_stabilizer_from_feedback(
+            reason="post_vr_handback"
+        )
+
         self.get_logger().info(
             "[EXP6-A] armed after VR release: "
             "waiting for fresh initial chunk; "
@@ -906,11 +981,321 @@ class R1ProRosOpenPIClient(Node):
         )
         return new_chunk
 
+    # ------------------------------------------------------------------
+    # GRIPPER-DEBOUNCE7
+    # ------------------------------------------------------------------
+
+    def _classify_gripper_intent(self, value: float):
+        """Return 0=LOW, 1=HIGH, None=inside hysteresis band."""
+        value = float(value)
+
+        if not np.isfinite(value):
+            return None
+
+        if value <= self.gripper_low_threshold:
+            return 0
+
+        if value >= self.gripper_high_threshold:
+            return 1
+
+        return None
+
+    def _feedback_gripper_state(self, value):
+        """
+        Convert current physical feedback into a latch state.
+
+        Clear endpoint feedback uses the normal hysteresis thresholds.
+        If feedback is currently between thresholds (e.g. gripper is moving),
+        use the threshold midpoint so the state machine still has one
+        well-defined side to hold.
+        """
+        if value is None:
+            return None
+
+        value = float(value)
+
+        if not np.isfinite(value):
+            return None
+
+        state = self._classify_gripper_intent(value)
+
+        if state is not None:
+            return state
+
+        midpoint = 0.5 * (
+            self.gripper_low_threshold + self.gripper_high_threshold
+        )
+        return 0 if value < midpoint else 1
+
+    def _reset_gripper_stabilizer_from_feedback(self, reason: str) -> None:
+        """
+        Clear all pending transitions and anchor each gripper latch to
+        the latest physical feedback.
+
+        This is used after VR handback. The same state is also refreshed
+        automatically after a long policy-output gap (episode/reset pause).
+        """
+        if not self.gripper_stabilizer_enabled:
+            return
+
+        for side, feedback in (
+            ("right", self.right_gripper),
+            ("left", self.left_gripper),
+        ):
+            state = self._feedback_gripper_state(feedback)
+
+            self._gripper_latched_state[side] = state
+            self._gripper_pending_state[side] = None
+            self._gripper_pending_count[side] = 0
+
+            # A real VR handback represents a freshly established human
+            # gripper state. Protect it from an immediate policy reversal.
+            if reason == "post_vr_handback":
+                self._gripper_lock_remaining[side] = (
+                    self.gripper_reversal_lock_steps
+                )
+            else:
+                self._gripper_lock_remaining[side] = 0
+
+            if feedback is not None and np.isfinite(float(feedback)):
+                self._gripper_hold_value[side] = float(feedback)
+            else:
+                self._gripper_hold_value[side] = None
+
+        self._gripper_last_policy_publish_time = None
+        self._gripper_skip_gap_reset_once = (
+            reason == "post_vr_handback"
+        )
+
+        self.get_logger().info(
+            "[gripper-stabilizer] reset: "
+            f"reason={reason}, "
+            f"right_latch={self._gripper_latched_state['right']}, "
+            f"left_latch={self._gripper_latched_state['left']}"
+        )
+
+    def _apply_gripper_stabilizer(
+        self,
+        action20: np.ndarray,
+        obs: dict,
+        now: float,
+    ) -> tuple[np.ndarray, bool]:
+        """
+        Stateful gripper-only debounce/hysteresis.
+
+        Arm and torso dimensions are never touched.
+
+        For each gripper independently:
+          - raw <= LOW threshold  -> LOW intent
+          - raw >= HIGH threshold -> HIGH intent
+          - otherwise             -> ambiguous; keep current latch
+
+        A transition opposite to the current latch must be requested for
+        N consecutive policy frames before it is committed.
+
+        Example, N=7:
+            H H H | L L L L L L L
+                    1 2 3 4 5 6 7 -> commit LOW
+
+        Any HIGH before count reaches 7 cancels the pending LOW transition.
+        """
+        if not self.gripper_stabilizer_enabled:
+            return action20, False
+
+        action = validate_action_chunk(
+            np.asarray([action20], dtype=np.float32)
+        )[0]
+        out = action.copy()
+
+        # A normal control interval is ~0.067 s at 15 Hz.
+        # A >1 s policy-output gap means episode pause/reset/intervention.
+        gap_reset_needed = (
+            self._gripper_last_policy_publish_time is None
+            or (
+                now - self._gripper_last_policy_publish_time
+            ) > 1.0
+        )
+
+        if gap_reset_needed:
+            if self._gripper_skip_gap_reset_once:
+                # post-VR handback has already initialized latch/hold/LOCK
+                # from physical feedback. Preserve that state for this first
+                # POLICY frame instead of immediately wiping the LOCK.
+                self._gripper_skip_gap_reset_once = False
+            else:
+                for side, idx in (("right", 7), ("left", 15)):
+                    state_value = None
+
+                    try:
+                        state_value = float(obs["state"][idx])
+                    except Exception:
+                        pass
+
+                    state = self._feedback_gripper_state(state_value)
+
+                    self._gripper_latched_state[side] = state
+                    self._gripper_pending_state[side] = None
+                    self._gripper_pending_count[side] = 0
+                    self._gripper_lock_remaining[side] = 0
+
+                    if state_value is not None and np.isfinite(state_value):
+                        self._gripper_hold_value[side] = state_value
+                    else:
+                        self._gripper_hold_value[side] = None
+        else:
+            self._gripper_skip_gap_reset_once = False
+
+        self._gripper_last_policy_publish_time = float(now)
+
+        changed = False
+
+        for side, idx in (
+            ("right", 7),
+            ("left", 15),
+        ):
+            raw_value = float(action[idx])
+            candidate = self._classify_gripper_intent(raw_value)
+            latched = self._gripper_latched_state[side]
+
+            # If initialization feedback was unavailable, initialize from
+            # the first clear policy intent. This first initialization is
+            # not treated as a state transition.
+            if latched is None:
+                if candidate is not None:
+                    self._gripper_latched_state[side] = candidate
+                    self._gripper_hold_value[side] = raw_value
+                    self._gripper_pending_state[side] = None
+                    self._gripper_pending_count[side] = 0
+                continue
+
+            # ----------------------------------------------------------
+            # REVERSAL LOCK
+            #
+            # After a committed transition, forbid the opposite state for
+            # N complete POLICY frames.
+            #
+            # Opposite intents observed during the lock are intentionally
+            # discarded. They are NOT allowed to pre-fill the debounce
+            # counter. Therefore, after the lock expires, confirmation
+            # must restart from candidate #1.
+            # ----------------------------------------------------------
+            if self._gripper_lock_remaining[side] > 0:
+                self._gripper_pending_state[side] = None
+                self._gripper_pending_count[side] = 0
+
+                self._gripper_lock_remaining[side] -= 1
+
+                if candidate == latched:
+                    # Same committed mode is always allowed. Preserve the
+                    # model's numeric target within that HIGH/LOW mode.
+                    self._gripper_hold_value[side] = raw_value
+                else:
+                    # Opposite or ambiguous intent: hold committed output.
+                    hold = self._gripper_hold_value[side]
+
+                    if hold is not None and np.isfinite(float(hold)):
+                        out[idx] = float(hold)
+                    else:
+                        try:
+                            out[idx] = float(obs["state"][idx])
+                        except Exception:
+                            out[idx] = raw_value
+
+                    if abs(float(out[idx]) - raw_value) > 1e-6:
+                        changed = True
+
+                continue
+
+            # Middle hysteresis band is not a valid confirmation frame.
+            # Hold the previously committed command and clear pending.
+            if candidate is None:
+                self._gripper_pending_state[side] = None
+                self._gripper_pending_count[side] = 0
+
+                hold = self._gripper_hold_value[side]
+                if hold is not None and np.isfinite(float(hold)):
+                    out[idx] = float(hold)
+
+                continue
+
+            # Policy agrees with the currently committed state.
+            # Cancel any opposite candidate sequence.
+            if candidate == latched:
+                self._gripper_pending_state[side] = None
+                self._gripper_pending_count[side] = 0
+
+                # Preserve the model's value inside the already committed
+                # HIGH/LOW state; do NOT quantize to fixed 0/80.
+                self._gripper_hold_value[side] = raw_value
+                continue
+
+            # Opposite clear intent.
+            if self._gripper_pending_state[side] == candidate:
+                self._gripper_pending_count[side] += 1
+            else:
+                self._gripper_pending_state[side] = candidate
+                self._gripper_pending_count[side] = 1
+
+            count = self._gripper_pending_count[side]
+
+            if count >= self.gripper_debounce_steps:
+                old_state = latched
+
+                self._gripper_latched_state[side] = candidate
+                self._gripper_pending_state[side] = None
+                self._gripper_pending_count[side] = 0
+                self._gripper_hold_value[side] = raw_value
+
+                # Start a fresh minimum-dwell / reversal-lock window.
+                self._gripper_lock_remaining[side] = (
+                    self.gripper_reversal_lock_steps
+                )
+
+                self.get_logger().info(
+                    "[gripper-stabilizer] COMMIT: "
+                    f"side={side}, "
+                    f"{old_state}->{candidate}, "
+                    f"confirmed_frames={self.gripper_debounce_steps}, "
+                    f"reversal_lock_frames={self.gripper_reversal_lock_steps}, "
+                    f"raw={raw_value:.3f}"
+                )
+
+                # 7th confirmation frame is the first frame that actually
+                # publishes the new gripper state.
+                continue
+
+            # Not confirmed yet: keep publishing the previously committed
+            # gripper command.
+            hold = self._gripper_hold_value[side]
+
+            if hold is not None and np.isfinite(float(hold)):
+                out[idx] = float(hold)
+            else:
+                # Conservative fallback: hold the current measured state.
+                try:
+                    out[idx] = float(obs["state"][idx])
+                except Exception:
+                    out[idx] = raw_value
+
+            if abs(float(out[idx]) - raw_value) > 1e-6:
+                changed = True
+
+        return out, changed
+
     def _publish_one_action(self, raw_action20, obs: dict, now: float):
         safe_action20, report = self.safety.sanitize(raw_action20, obs["state"])
         safe_action20, smoothed = self._smooth_published_action(safe_action20)
         if smoothed:
             report.reasons.append("publish_smooth")
+
+        safe_action20, gripper_held = self._apply_gripper_stabilizer(
+            safe_action20,
+            obs,
+            now,
+        )
+        if gripper_held:
+            report.reasons.append("gripper_debounce_hold")
+
         self.last_safe_action20 = safe_action20.copy()
         self.published_steps += 1
 
@@ -1139,6 +1524,42 @@ def parse_args():
     parser.add_argument("--disable-action-smoothing", action="store_true", help="Disable chunk-boundary action smoothing.")
     parser.add_argument("--disable-publish-smoothing", action="store_true", help="Disable final EMA low-pass smoothing against the last published action.")
     parser.add_argument("--publish-smooth-alpha", type=float, default=0.35, help="EMA low-pass factor for final joint publish smoothing. 1.0 means no smoothing; lower is smoother but slower.")
+
+    # GRIPPER-DEBOUNCE7: default OFF so the sealed formal baseline is unchanged.
+    parser.add_argument(
+        "--enable-gripper-stabilizer",
+        action="store_true",
+        help="Enable stateful gripper-only hysteresis/debounce/latch.",
+    )
+    parser.add_argument(
+        "--gripper-debounce-steps",
+        type=int,
+        default=7,
+        help="Require this many consecutive opposite gripper intents before committing.",
+    )
+    parser.add_argument(
+        "--gripper-reversal-lock-steps",
+        type=int,
+        default=0,
+        help=(
+            "After a committed gripper transition, ignore opposite "
+            "state intents for this many policy frames before allowing "
+            "a fresh debounce sequence."
+        ),
+    )
+    parser.add_argument(
+        "--gripper-low-threshold",
+        type=float,
+        default=20.0,
+        help="Gripper command <= this value is a clear LOW intent.",
+    )
+    parser.add_argument(
+        "--gripper-high-threshold",
+        type=float,
+        default=60.0,
+        help="Gripper command >= this value is a clear HIGH intent.",
+    )
+
     parser.add_argument("--max-steps", type=int, default=0, help="0 means no limit")
     parser.add_argument("--duration-sec", type=float, default=0.0, help="0 means no limit")
     parser.add_argument("--preview-period-sec", type=float, default=1.0)

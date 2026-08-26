@@ -19,9 +19,10 @@ cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
 PROMPT="hang the wire stripper on the wall hook" \
+ROLLOUT_ROOT="/home/lixiang/PROJECT/RLinf/datasets/r1pro_recap" \
 bash myscripts/record_tools/run_r1pro_recap_rollout.sh \
   --execute \
-  --round-id 2 \
+  --round-id 4 \
   --policy-id pi05_r1pro_finetune_2500 \
   --rate-hz 15 \
   --requery-steps 20 \
@@ -29,7 +30,7 @@ bash myscripts/record_tools/run_r1pro_recap_rollout.sh \
   --rtc-execution-horizon 10 \
   --enable-client-smoothing \
   --smooth-transition-steps 4 \
-  --publish-smooth-alpha 0.36 
+  --publish-smooth-alpha 0.36
 
 
 
@@ -42,13 +43,13 @@ bash myscripts/record_tools/run_r1pro_recap_rollout.sh \
 cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
-RAW="/home/lixiang/PROJECT/RLinf/datasets/r1pro_recap/round_002/accepted"
-OUT="/home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_002_mixed"
+RAW="/home/lixiang/PROJECT/RLinf/datasets/r1pro_recap/round_004/accepted"
+OUT="/home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_004_mixed"
 
 python myscripts/record_tools/finalize_lerobot_dataset.py \
   --input "$RAW" \
   --output "$OUT" \
-  --repo-id lixiang/r1pro_recap_round_002_mixed \
+  --repo-id lixiang/r1pro_recap_round_004_mixed \
   --fps 15
 
 
@@ -58,8 +59,8 @@ python myscripts/record_tools/finalize_lerobot_dataset.py \
 cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
 
-LEROBOT="/home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_002_mixed"
-PLOT_OUT="/home/lixiang/PROJECT/RLinf/analysis/recap_round_002_action_report_ema036"
+LEROBOT="/home/lixiang/PROJECT/RLinf/datasets/lerobot/r1pro_recap_round_004_mixed"
+PLOT_OUT="/home/lixiang/PROJECT/RLinf/analysis/recap_round_004_action_report_ema036"
 
 rm -rf "$PLOT_OUT"
 

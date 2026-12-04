@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
+
 from rlinf.config import torch_dtype_from_precision
 from rlinf.models.embodiment.openpi_rlinf.utils.rlt_utils import (
     FULL_WEIGHTS_CANDIDATES,
@@ -59,6 +61,14 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         if torch_dtype is not None
         else torch_dtype_from_precision(cfg.precision)
     )
+    embed_precision = OmegaConf.select(model_cfg, "embed_dtype", default="bf16")
+    embed_dtype = torch_dtype_from_precision(embed_precision)
+    embed_dtype_name = {
+        None: "bfloat16",
+        torch.float16: "float16",
+        torch.bfloat16: "bfloat16",
+        torch.float32: "float32",
+    }[embed_dtype]
 
     model_path = pathlib.Path(cfg.model_path).expanduser()
     safetensors_path = resolve_model_safetensors(model_path)
@@ -76,7 +86,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "action_dim": int(model_cfg.model_action_dim),
         "paligemma_variant": str(model_cfg.paligemma_variant),
         "action_expert_variant": str(model_cfg.action_expert_variant),
-        "dtype": "bfloat16",
+        "dtype": embed_dtype_name,
         "pcd": False,
     }
     discrete_state_input = OmegaConf.select(

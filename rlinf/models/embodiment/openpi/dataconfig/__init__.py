@@ -18,16 +18,16 @@ import difflib
 import pathlib
 from typing import Optional
 
+from omegaconf import DictConfig, OmegaConf
+
 import openpi.models.pi0_config as pi0_config
 import openpi.training.optimizer as _optimizer
 import openpi.training.weight_loaders as weight_loaders
-from omegaconf import DictConfig, OmegaConf
 from openpi.training.config import (
     AssetsConfig,
     DataConfig,
     TrainConfig,
 )
-
 from rlinf.models.embodiment.openpi.dataconfig.behavior_dataconfig import (
     LeRobotBehaviorDataConfig,
 )
@@ -65,6 +65,7 @@ from rlinf.models.embodiment.openpi.dataconfig.polaris_dataconfig import (
     LeRobotPolarisDroidDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.r1pro_dataconfig import (
+    LeRobotR1Pro16DDataConfig,
     LeRobotR1ProDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.realworld_dataconfig import (
@@ -500,6 +501,27 @@ _CONFIGS = [
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         num_train_steps=20_000,
+    ),
+    TrainConfig(
+        name="pi05_r1pro_16d_delta",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=50,
+            dtype="float32",
+        ),
+        data=LeRobotR1Pro16DDataConfig(
+            repo_id="lixiang/stack_plates_and_cups_16d",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(
+                assets_dir=("checkpoints/openpi/pi05-r1pro-16d-fp32-7000")
+            ),
+            use_delta_joint_actions=True,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/home/lixiang/PROJECT/openpi/checkpoints/pi05-fp32-7000/params"
+        ),
+        pytorch_weight_path=("checkpoints/openpi/pi05-r1pro-16d-fp32-7000"),
+        num_train_steps=30_000,
     ),
     TrainConfig(
         name="pi05_gsenv",

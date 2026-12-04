@@ -20,8 +20,9 @@ an in-code config registry. The JAX parameter tree is loaded with a lazily
 imported ``orbax`` / ``jax`` (kept out of module import so this package imports
 without JAX installed and without depending on the external ``openpi`` package).
 
-The converted weights are written as fp32 ``model.safetensors`` while the emitted
-``config.json`` records a ``dtype: bfloat16`` hint for the eval loader.
+The converted weights are written as fp32 ``model.safetensors``. The emitted
+``config.json`` dtype is a loader hint and can be selected independently without
+casting the saved tensors.
 """
 
 from __future__ import annotations
@@ -41,6 +42,21 @@ from rlinf.utils.ckpt_convertor.openpi._core import (
 _SIGLIP_WIDTH = 1152
 _PALIGEMMA_WIDTH = 2048
 _ACTION_WIDTH = 1024
+
+
+def _unwrap_value_leaves(tree):
+    """Strip the ``{'value': array}`` wrappers used by Flax NNX state.
+
+    This is the compatibility logic from RLinf's current official
+    ``jax_to_openpi`` converter. Newer OpenPI checkpoints store every NNX
+    parameter below a ``value`` key, while older checkpoints expose arrays
+    directly. Supporting both forms keeps the numerical arrays unchanged.
+    """
+    if isinstance(tree, dict):
+        if len(tree) == 1 and isinstance(tree.get("value"), np.ndarray):
+            return tree["value"]
+        return {key: _unwrap_value_leaves(value) for key, value in tree.items()}
+    return tree
 
 
 def _load_jax_params(checkpoint_dir: str | pathlib.Path) -> dict:
@@ -75,7 +91,49 @@ def _load_jax_params(checkpoint_dir: str | pathlib.Path) -> dict:
     # peel a single ``params`` wrapper when present.
     if "PaliGemma" not in restored and isinstance(restored.get("params"), dict):
         restored = restored["params"]
-    return restored
+    return _unwrap_value_leaves(restored)
+
+
+def _validate_global_shapes(params: dict) -> None:
+    """Reject incomplete per-device shards before writing an output model.
+
+    OpenPI checkpoints trained on an FSDP mesh may record local write shapes in
+    ``array_metadatas``. Orbax must reconstruct the global arrays during the
+    NumPy restore. These invariant tensors cover every commonly sharded axis,
+    so a local 1/N shard cannot silently pass into the converter.
+    """
+    shape_checks = {
+        "PaliGemma/img/embedding/kernel": (
+            params["PaliGemma"]["img"]["embedding"]["kernel"].shape,
+            (14, 14, 3, _SIGLIP_WIDTH),
+        ),
+        "PaliGemma/img/pos_embedding": (
+            params["PaliGemma"]["img"]["pos_embedding"].shape,
+            (1, 256, _SIGLIP_WIDTH),
+        ),
+        "PaliGemma/llm/embedder/input_embedding": (
+            params["PaliGemma"]["llm"]["embedder"]["input_embedding"].shape,
+            (257152, _PALIGEMMA_WIDTH),
+        ),
+        "action_in_proj/kernel": (
+            params["action_in_proj"]["kernel"].shape,
+            (32, _ACTION_WIDTH),
+        ),
+        "action_out_proj/kernel": (
+            params["action_out_proj"]["kernel"].shape,
+            (_ACTION_WIDTH, 32),
+        ),
+    }
+    mismatches = {
+        key: {"actual": actual, "expected": expected}
+        for key, (actual, expected) in shape_checks.items()
+        if tuple(actual) != expected
+    }
+    if mismatches:
+        raise ValueError(
+            "Orbax checkpoint arrays were not globally reassembled; refusing "
+            f"to convert incomplete device shards: {mismatches}"
+        )
 
 
 def convert_siglip(params: dict) -> dict:
@@ -290,12 +348,12 @@ def convert(
     """Convert a JAX checkpoint dir to an OpenPI_RLinf checkpoint.
 
     Loads the JAX params from ``input_model``, converts SigLIP/LLM/projections,
-    writes ``output_model/model.safetensors`` (fp32 weights) + ``config.json``
-    (carrying a ``dtype: bfloat16`` hint), and copies ``input_norm_stats`` verbatim
-    to ``output_norm_stats``.
+    writes ``output_model/model.safetensors`` (fp32 weights) + ``config.json``,
+    and copies ``input_norm_stats`` verbatim to ``output_norm_stats``.
     """
     output_model = pathlib.Path(output_model)
     params = _load_jax_params(input_model)
+    _validate_global_shapes(params)
 
     merged: dict[str, torch.Tensor] = {}
     for part in (
@@ -344,6 +402,15 @@ def add_arguments(parser) -> None:
     parser.add_argument("--max-token-len", type=int, default=200)
     parser.add_argument("--paligemma-variant", default="gemma_2b")
     parser.add_argument("--action-expert-variant", default="gemma_300m")
+    parser.add_argument(
+        "--dtype",
+        choices=("float32", "bfloat16"),
+        default="bfloat16",
+        help=(
+            "dtype hint written to config.json; converted safetensors weights "
+            "remain FP32 in either case"
+        ),
+    )
 
 
 def run(args) -> None:
@@ -359,4 +426,5 @@ def run(args) -> None:
         max_token_len=args.max_token_len,
         paligemma_variant=args.paligemma_variant,
         action_expert_variant=args.action_expert_variant,
+        dtype=args.dtype,
     )

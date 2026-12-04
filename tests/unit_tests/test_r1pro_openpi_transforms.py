@@ -86,3 +86,34 @@ def test_r1pro_actions_use_mixed_delta_mask_and_pad_to_model_dimension():
     np.testing.assert_array_equal(
         transformed["actions"][:, [7, 15]], actions[:, [7, 15]]
     )
+
+
+def test_r1pro_16d_config_matches_original_jax_training_contract():
+    """The 16D registry must preserve left/right order and mixed delta actions."""
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+
+    config = get_openpi_config("pi05_r1pro_16d_delta")
+    data_config = config.data.create(config.assets_dirs, config.model)
+    state = np.arange(16, dtype=np.float32)
+    actions = np.broadcast_to(state + 3, (50, 16)).copy()
+    sample = {
+        "images": {"cam_high": np.zeros((8, 8, 3), dtype=np.uint8)},
+        "state": state,
+        "actions": actions,
+        "prompt": "stack the plates and cups",
+    }
+
+    transformed = sample
+    for transform in data_config.data_transforms.inputs:
+        transformed = transform(transformed)
+
+    arm_indices = [*range(7), *range(8, 15)]
+    assert config.model.action_horizon == 50
+    assert config.model.dtype == "float32"
+    assert data_config.asset_id == "lixiang/stack_plates_and_cups_16d"
+    assert transformed["state"].shape == (16,)
+    assert transformed["actions"].shape == (50, 16)
+    np.testing.assert_allclose(transformed["actions"][:, arm_indices], 3.0)
+    np.testing.assert_array_equal(
+        transformed["actions"][:, [7, 15]], actions[:, [7, 15]]
+    )

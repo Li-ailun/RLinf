@@ -1,7 +1,7 @@
 # OpenPI checkpoint convertors
 
 Consolidated convertors for the self-contained OpenPI Pi0 and Pi0.5 checkpoints
-used by the `openpi_rlinf` model package. Five conversion modes share one core
+used by the `openpi_rlinf` model package. Conversion modes share one core
 (`_core.py`) that owns the common plumbing: locating `model.safetensors` inside a
 checkpoint directory, safetensors load/save, `config.json` read/write, the
 wrapper/FSDP prefix strip, and the single `copy_norm_stats` helper.
@@ -9,7 +9,7 @@ wrapper/FSDP prefix strip, and the single `copy_norm_stats` helper.
 Unified entry point:
 
 ```bash
-python -m rlinf.utils.ckpt_convertor.openpi.convert --mode {jax_to_openpi_rlinf,openpi_pytorch_to_openpi_rlinf,sft_to_openpi_rlinf,openpi_rlinf_to_openpi_pytorch,sft2deploy} ...
+python -m rlinf.utils.ckpt_convertor.openpi.convert --mode {jax_to_openpi,jax_to_openpi_rlinf,openpi_pytorch_to_openpi_rlinf,sft_to_openpi_rlinf,openpi_rlinf_to_openpi_pytorch,sft2deploy} ...
 ```
 
 Two named checkpoint layouts are referenced throughout:
@@ -26,9 +26,10 @@ The norm-stats file is never modified: every mode copies the input
 
 ---
 
-## `jax_to_openpi_rlinf`
+## `jax_to_openpi`
 
 JAX Pi0/Pi05 orbax checkpoint -> OpenPI_RLinf bare `Pi0` layout.
+`jax_to_openpi_rlinf` remains as a backward-compatible alias.
 
 - **Input**: a JAX checkpoint directory containing a `params/` subdir (orbax
   pytree). The `--input-norm-stats` path points at the matching
@@ -36,20 +37,26 @@ JAX Pi0/Pi05 orbax checkpoint -> OpenPI_RLinf bare `Pi0` layout.
   when this mode runs).
 - **Output**: `<output-model>/model.safetensors` + `<output-model>/config.json`;
   norm-stats copied to `--output-norm-stats`.
-- **Dtype policy**: weights are written in **fp32**, but the emitted
-  `config.json` records a `"dtype": "bfloat16"` hint for the eval loader.
+- **Dtype policy**: weights are always written in **fp32**. `--dtype` only
+  selects the loader hint stored in `config.json`; use `--dtype float32` for an
+  all-FP32 source model.
+- **Sharded checkpoint safety**: the restored global shapes are checked before
+  writing output, so an unreassembled FSDP device shard is rejected.
 - **Norm-stats**: input copied verbatim to the output path.
 
 ```bash
-python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi_rlinf \
+python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
     --input-model       /path/to/pi05_base \
     --input-norm-stats  /path/to/norm_stats.json \
     --output-model      /path/to/pi05_base_openpi_rlinf \
-    --output-norm-stats /path/to/pi05_base_openpi_rlinf/physical-intelligence/behavior/norm_stats.json
+    --output-norm-stats /path/to/pi05_base_openpi_rlinf/physical-intelligence/behavior/norm_stats.json \
+    --dtype float32
 ```
 
 Optional shape flags: `--no-pi05`, `--action-dim`, `--action-horizon`,
 `--max-token-len`, `--paligemma-variant`, `--action-expert-variant`.
+The local extension `--dtype {float32,bfloat16}` does not cast checkpoint
+tensors; it only keeps `config.json` consistent with the intended runtime.
 
 ---
 

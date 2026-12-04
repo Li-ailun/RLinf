@@ -235,3 +235,5 @@ events.out.tfevents.*
 *~
 .DS_Store
 Thumbs.db
+
+/results/r1pro_fp32_parity_20261204/

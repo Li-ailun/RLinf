@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 
 from rlinf.utils.ckpt_convertor.openpi import (
+    jax_to_openpi,
     jax_to_openpi_rlinf,
     openpi_pytorch_to_openpi_rlinf,
     openpi_rlinf_to_openpi_pytorch,
@@ -50,6 +51,7 @@ from rlinf.utils.ckpt_convertor.openpi import (
 # kernels retain the original terminology: old = OpenPI PyTorch, new =
 # OpenPI_RLinf.
 _MODES = {
+    "jax_to_openpi": jax_to_openpi,
     "jax_to_openpi_rlinf": jax_to_openpi_rlinf,
     "openpi_pytorch_to_openpi_rlinf": openpi_pytorch_to_openpi_rlinf,
     "sft_to_openpi_rlinf": pt_to_safetensors,

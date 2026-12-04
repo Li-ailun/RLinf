@@ -3,7 +3,7 @@
 # R1Pro OpenPI communication module: ROS2 client node.
 # 功能说明：真实部署/回放测试的主通讯节点。负责从 ROS2 订阅三路图像、左右臂、
 # 左右夹爪和腰部反馈，组装 OpenPI 所需 obs = images + state20 + prompt；
-# 再通过 websocket 调用本地 OpenPI policy server 获取 actions [horizon, 20]。
+# 再通过 websocket 调用本地 OpenPI policy server（旧 20D 或原生 16D）。
 # 收到 action20 后，本节点只做安全检查、限幅、拆分和发布；不要在这里手动 action + state，
 # 因为 OpenPI server 的 AbsoluteActions 已经把 delta 输出恢复成 absolute action。
 # 支持 hold-current/mock、dry-run、execute、show-images、record-debug 和安全限幅。
@@ -31,6 +31,12 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
+# Import the lightweight layout helper without loading RLinf's training
+# dependencies into the system Python environment used for ROS.
+_LAYOUT_DIR = THIS_DIR.parents[1] / "rlinf/utils"
+if str(_LAYOUT_DIR) not in sys.path:
+    sys.path.append(str(_LAYOUT_DIR))
+
 from r1pro_action_utils import (  # noqa: E402
     action_table,
     build_state20,
@@ -48,6 +54,7 @@ from r1pro_constants import (  # noqa: E402
     DEFAULT_REQUERY_STEPS,
     DELTA_ACTION_MASK,
     FIXED_TORSO_TARGET,
+    IDX_TORSO,
     LEFT_ARM_FALLBACK_NAMES,
     LEFT_GRIPPER_TARGET_JOINT_NAME,
     RIGHT_ARM_FALLBACK_NAMES,
@@ -66,6 +73,14 @@ from r1pro_constants import (  # noqa: E402
     TOPIC_TARGET_GRIPPER_RIGHT,
     TOPIC_TARGET_TORSO,
     TORSO_FALLBACK_NAMES,
+)
+from r1pro_layout import (  # noqa: E402
+    LAYOUT_20D,
+    canonical_layout,
+    physical_dim,
+    policy_to_robot20,
+    robot20_to_policy,
+    validate_policy_metadata,
 )
 from r1pro_safety import ActionSafetyLimiter  # noqa: E402
 
@@ -102,6 +117,7 @@ def _now_ns() -> int:
 ANSI_BLUE = "\033[94m"
 ANSI_YELLOW = "\033[93m"
 ANSI_RESET = "\033[0m"
+_NATIVE16_DEFAULT_PROMPT = "stack the plates and cups"
 
 
 class R1ProRosOpenPIClient(Node):
@@ -111,6 +127,11 @@ class R1ProRosOpenPIClient(Node):
         self.execute = bool(args.execute)
         self.prompt = args.prompt
         self.policy_mode = "hold_current" if args.mock_policy else args.policy_mode
+        self.policy_layout = canonical_layout(args.policy_layout)
+        self.policy_torso_commanded = self.policy_layout == LAYOUT_20D
+        self.policy_action_dim = physical_dim(self.policy_layout)
+        if not self.policy_torso_commanded and args.force_fixed_torso_target:
+            raise ValueError("--force-fixed-torso-target is incompatible with --policy-layout 16d")
 
         self.policy = None
         if self.policy_mode == "server":
@@ -121,7 +142,9 @@ class R1ProRosOpenPIClient(Node):
                 ) from OPENPI_CLIENT_IMPORT_ERROR
             self.get_logger().info(f"Connecting to OpenPI server ws://{args.host}:{args.port}")
             self.policy = websocket_client_policy.WebsocketClientPolicy(host=args.host, port=args.port)
-            self.get_logger().info(f"Connected. Server metadata: {self.policy.get_server_metadata()}")
+            metadata = self.policy.get_server_metadata()
+            validate_policy_metadata(metadata, self.policy_layout)
+            self.get_logger().info(f"Connected. Server metadata: {metadata}")
         elif self.policy_mode == "hold_current":
             self.get_logger().warn("Using hold-current/mock policy. No OpenPI server will be queried.")
         else:
@@ -295,6 +318,7 @@ class R1ProRosOpenPIClient(Node):
         self.get_logger().info("R1Pro ROS OpenPI client initialized.")
         self.get_logger().info(
             f"policy_mode={self.policy_mode}, execute={self.execute}, "
+            f"policy_layout={self.policy_layout}, policy_torso_commanded={self.policy_torso_commanded}, "
             f"rate_hz={args.rate_hz}, requery_steps={args.requery_steps}, "
             f"infer_mode={'async' if self.async_enabled else 'sync'}, "
             f"async_prefetch_steps={args.async_prefetch_steps}, "
@@ -336,7 +360,11 @@ class R1ProRosOpenPIClient(Node):
 
         self.pub_right_arm = self.create_publisher(JointState, self.args.topic_target_arm_right, 10)
         self.pub_left_arm = self.create_publisher(JointState, self.args.topic_target_arm_left, 10)
-        self.pub_torso = self.create_publisher(JointState, self.args.topic_target_torso, 10)
+        self.pub_torso = (
+            self.create_publisher(JointState, self.args.topic_target_torso, 10)
+            if self.policy_torso_commanded
+            else None
+        )
 
         if self.args.gripper_target_type == "joint_state":
             self.pub_right_gripper = self.create_publisher(JointState, self.args.topic_target_gripper_right, 10)
@@ -395,10 +423,15 @@ class R1ProRosOpenPIClient(Node):
         self._set_gripper(side, float(msg.position[0]))
 
     def _ready(self) -> bool:
-        return all(x is not None for x in [
+        have_feedback = all(x is not None for x in [
             self.cam_high, self.cam_left_wrist, self.cam_right_wrist,
             self.right_arm, self.right_gripper, self.left_arm, self.left_gripper, self.torso,
         ])
+        # Cached native16 chunks still use live feedback for safety and
+        # robot20 auditing, even on ticks that do not contact the server.
+        return have_feedback and (
+            self.policy_torso_commanded or bool(np.isfinite(self._build_state20()).all())
+        )
 
     def _build_state20(self) -> np.ndarray:
         return build_state20(self.right_arm, self.right_gripper, self.left_arm, self.left_gripper, self.torso)
@@ -541,10 +574,30 @@ class R1ProRosOpenPIClient(Node):
             self.get_logger().info("Hold-current/mock action chunk generated from current state.")
             result = {"actions": actions}
         else:
+            policy_obs = obs
+            if not self.policy_torso_commanded:
+                # Keep the queue and snapshots in robot20 order. Only the
+                # wire request is left-first, and its RTC tail stays absolute.
+                policy_obs = {**obs, "state": robot20_to_policy(obs["state"], self.policy_layout)}
+                if "rtc" in obs:
+                    rtc = dict(obs["rtc"])
+                    previous = rtc.get("prev_chunk_left_over")
+                    if previous is not None:
+                        rtc["prev_chunk_left_over"] = robot20_to_policy(previous, self.policy_layout)
+                    policy_obs["rtc"] = rtc
             t0 = time.monotonic()
-            result = self.policy.infer(obs)
+            result = self.policy.infer(policy_obs)
             dt_ms = (time.monotonic() - t0) * 1000.0
-            actions = validate_action_chunk(result["actions"])
+            actions = result["actions"]
+            if not self.policy_torso_commanded:
+                actions = np.asarray(actions, dtype=np.float32)
+                expected = (ACTION_HORIZON_DEFAULT, self.policy_action_dim)
+                if actions.shape != expected:
+                    raise ValueError(f"Expected native policy actions of shape {expected}, got {actions.shape}")
+                actions = policy_to_robot20(
+                    actions, self.policy_layout, torso_feedback=obs["state"][IDX_TORSO]
+                )
+            actions = validate_action_chunk(actions)
             timing = {"client_roundtrip_ms": dt_ms, "policy_timing": result.get("policy_timing", {}), "server_timing": result.get("server_timing", {})}
             self._update_rtc_server_status(obs, result)
             self.get_logger().info(f"Received action chunk: shape={actions.shape}, timing={timing}")
@@ -553,6 +606,17 @@ class R1ProRosOpenPIClient(Node):
         if self.record_writer is not None:
             self._record_query(obs, result, actions)
         return actions
+
+    def _action_layout_metadata(self) -> dict[str, str | int | bool]:
+        metadata: dict[str, str | int | bool] = {
+            "policy_action_layout": self.policy_layout,
+            "policy_action_dim": self.policy_action_dim,
+            "policy_torso_commanded": self.policy_torso_commanded,
+            "raw_action_layout": LAYOUT_20D,
+        }
+        if not self.policy_torso_commanded:
+            metadata["policy_torso_audit"] = "feedback_only"
+        return metadata
 
     def _update_rtc_server_status(self, obs: dict, result: dict):
         if not self.rtc_enabled or "rtc" not in obs:
@@ -605,6 +669,7 @@ class R1ProRosOpenPIClient(Node):
                 "state20": obs["state"].astype(float).tolist(),
                 "actions_shape": list(actions.shape),
                 "actions_npz": str(npz_path),
+                **self._action_layout_metadata(),
                 "image_paths": img_paths,
                 "policy_timing": result.get("policy_timing", {}),
                 "server_timing": result.get("server_timing", {}),
@@ -622,6 +687,7 @@ class R1ProRosOpenPIClient(Node):
                 "action_index": self.action_index,
                 "raw_action20": np.asarray(raw_action, dtype=float).tolist(),
                 "safe_action20": np.asarray(safe_action, dtype=float).tolist(),
+                **self._action_layout_metadata(),
                 "safety": safety_summary,
             })
 
@@ -1284,6 +1350,9 @@ class R1ProRosOpenPIClient(Node):
 
     def _publish_one_action(self, raw_action20, obs: dict, now: float):
         safe_action20, report = self.safety.sanitize(raw_action20, obs["state"])
+        if not self.policy_torso_commanded and not np.isfinite(safe_action20).all():
+            self.get_logger().error("Skipping native16 step: nonfinite action after safety filtering")
+            return
         safe_action20, smoothed = self._smooth_published_action(safe_action20)
         if smoothed:
             report.reasons.append("publish_smooth")
@@ -1295,6 +1364,18 @@ class R1ProRosOpenPIClient(Node):
         )
         if gripper_held:
             report.reasons.append("gripper_debounce_hold")
+
+        if not self.policy_torso_commanded:
+            # The queue's torso columns are not model output or commands.
+            # Use this tick's feedback in both raw and processed audit
+            # rows, without altering the queued policy targets.
+            torso_feedback = obs["state"][IDX_TORSO]
+            raw_action20 = np.asarray(raw_action20, dtype=np.float32).copy()
+            raw_action20[IDX_TORSO] = torso_feedback
+            safe_action20[IDX_TORSO] = torso_feedback
+            if not (np.isfinite(raw_action20).all() and np.isfinite(safe_action20).all()):
+                self.get_logger().error("Skipping native16 step: nonfinite action or audit vector")
+                return
 
         self.last_safe_action20 = safe_action20.copy()
         self.published_steps += 1
@@ -1471,10 +1552,15 @@ class R1ProRosOpenPIClient(Node):
         return msg
 
     def _publish_action20(self, action20):
+        if not self.policy_torso_commanded:
+            action20 = np.asarray(action20, dtype=np.float32)
+            if not np.isfinite(action20).all():
+                raise ValueError("Refusing to publish a nonfinite native16 action")
         parts = split_action20(action20)
         self.pub_right_arm.publish(self._make_joint_state(self.right_arm_names, parts["right_arm"], RIGHT_ARM_FALLBACK_NAMES))
         self.pub_left_arm.publish(self._make_joint_state(self.left_arm_names, parts["left_arm"], LEFT_ARM_FALLBACK_NAMES))
-        self.pub_torso.publish(self._make_joint_state(self.torso_names, parts["torso"], TORSO_FALLBACK_NAMES))
+        if self.pub_torso is not None:
+            self.pub_torso.publish(self._make_joint_state(self.torso_names, parts["torso"], TORSO_FALLBACK_NAMES))
 
         if self.args.gripper_target_type == "joint_state":
             self.pub_right_gripper.publish(self._make_gripper_joint_state(self.args.right_gripper_joint_name, parts["right_gripper"]))
@@ -1504,8 +1590,14 @@ def parse_args():
     parser = argparse.ArgumentParser(description="R1Pro ROS2 <-> OpenPI websocket client")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--prompt", default=DEFAULT_PROMPT)
+    parser.add_argument("--prompt", help="Override the default task prompt for the selected policy layout.")
     parser.add_argument("--policy-mode", choices=["server", "hold_current"], default="server")
+    parser.add_argument(
+        "--policy-layout",
+        choices=["20d", "16d"],
+        default="20d",
+        help="Policy wire layout: legacy 20D right-first, or 16D left-first with no policy torso publication.",
+    )
     parser.add_argument("--mock-policy", action="store_true", help="Alias for --policy-mode hold_current")
     parser.add_argument("--execute", action="store_true", help="Actually publish robot target commands.")
 
@@ -1597,6 +1689,8 @@ def parse_args():
     parser.add_argument("--left-gripper-joint-name", default=LEFT_GRIPPER_TARGET_JOINT_NAME)
 
     args, ros_args = parser.parse_known_args()
+    if args.prompt is None:
+        args.prompt = _NATIVE16_DEFAULT_PROMPT if args.policy_layout == "16d" else DEFAULT_PROMPT
     return args, ros_args
 
 

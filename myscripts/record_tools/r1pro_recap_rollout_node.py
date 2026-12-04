@@ -403,6 +403,7 @@ def _make_rollout_client_class(base_module):
             episode_id = self.episode_writer.start(
                 prompt=self.prompt,
                 metadata={
+                    **self._action_layout_metadata(),
                     "execute": self.execute,
                     "rate_hz": float(self.args.rate_hz),
                     "model_horizon": 50,

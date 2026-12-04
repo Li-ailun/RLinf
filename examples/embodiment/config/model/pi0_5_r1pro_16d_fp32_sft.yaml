@@ -1,0 +1,24 @@
+# Ordinary native SFT model fragment, NOT a CFG training configuration.
+model_type: "openpi_rlinf"
+precision: fp32
+is_lora: False
+lora_rank: 32
+num_action_chunks: 50
+action_dim: 16
+use_proprio: True
+num_steps: 10
+add_value_head: False
+
+openpi:
+  task: sft
+  config_name: "pi05_r1pro_16d_delta"
+  embed_dtype: fp32
+  num_images_in_input: 3
+  action_chunk: ${..num_action_chunks}
+  num_steps: ${..num_steps}
+  action_env_dim: ${..action_dim}
+  model_action_dim: 32
+  paligemma_variant: "gemma_2b"
+  action_expert_variant: "gemma_300m"
+  max_token_len: 200
+  discrete_state_input: True

@@ -9,10 +9,43 @@
 """OpenPI input and output transforms for the real Galaxea R1 Pro."""
 
 import dataclasses
+from collections.abc import Mapping
 from typing import ClassVar
 
 import numpy as np
+
 from openpi import transforms
+
+
+def validate_native_16d_norm_stats(
+    norm_stats: Mapping[str, transforms.NormStats] | None,
+    *,
+    use_quantiles: bool,
+    required_keys: tuple[str, ...] = (),
+) -> None:
+    """Validate provided 16D stats before OpenPI can skip or slice them."""
+    if norm_stats is None:
+        return
+    missing = set(required_keys) - norm_stats.keys()
+    if missing:
+        raise ValueError(
+            f"Native R1 Pro 16D norm stats are missing keys: {sorted(missing)}"
+        )
+    for key in ("state", "actions"):
+        if key not in norm_stats:
+            continue
+        for field in ("mean", "std", "q01", "q99"):
+            value = getattr(norm_stats[key], field)
+            label = f"Native R1 Pro 16D norm stats for {key}.{field}"
+            if value is None:
+                if use_quantiles or field in ("mean", "std"):
+                    raise ValueError(f"{label} are required")
+                continue
+            value = np.asarray(value)
+            if value.shape != (16,):
+                raise ValueError(f"{label} must have shape (16,), got {value.shape}")
+            if value.dtype.kind not in "iuf" or not np.isfinite(value).all():
+                raise ValueError(f"{label} must contain only finite numbers")
 
 
 def _as_float32_vector(value: np.ndarray, dim: int, name: str) -> np.ndarray:
@@ -48,7 +81,7 @@ def _to_uint8_hwc_image(value, name: str) -> np.ndarray:
 
 @dataclasses.dataclass(frozen=True)
 class R1ProInputs(transforms.DataTransformFn):
-    """Convert the real R1 Pro 20D dataset/inference format to OpenPI keys."""
+    """Convert R1 Pro data to OpenPI keys without changing its physical order."""
 
     state_dim: int = 20
     action_dim: int = 20

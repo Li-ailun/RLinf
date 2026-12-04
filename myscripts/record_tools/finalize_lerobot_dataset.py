@@ -16,14 +16,27 @@ The final LeRobot timestamp is reprojected to ``frame_index / fps``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
-import math
+import sys
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.lerobot_dataset import CODEBASE_VERSION, LeRobotDataset
+
+# Keep the existing `python myscripts/record_tools/finalize_lerobot_dataset.py` entry point.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from rlinf.utils.r1pro_layout import (  # noqa: E402
+    LAYOUT_16D,
+    LAYOUT_20D,
+    canonical_layout,
+    physical_dim,
+    robot20_to_policy,
+)
 
 CAMERA_FEATURES = {
     "cam_high": "observation.images.cam_high",
@@ -37,7 +50,6 @@ STATE_NAMES = [
     "left_gripper",
     *(f"torso_j{i}" for i in range(4)),
 ]
-ACTION_NAMES = [f"target_{name}" for name in STATE_NAMES]
 TIMELINE_SCHEMA = "recap_r1pro_active_control_timeline_v2"
 LEGACY_TIMELINE_SCHEMA = "recap_r1pro_behavior_timeline_v1"
 
@@ -48,6 +60,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repo-id", required=True)
     parser.add_argument("--fps", type=int, default=15)
+    parser.add_argument(
+        "--image-storage",
+        choices=("image", "video"),
+        default="image",
+        help="Use video for compact AV1 MP4 camera storage (OpenPI v2.1 style), "
+        "or image for the legacy embedded-image format. Resolution and behavior labels are unchanged.",
+    )
+    parser.add_argument(
+        "--action-layout",
+        choices=("20d", "16d"),
+        default="20d",
+        help="Export absolute right-first 20D (legacy default) or left-first 16D targets. "
+        "Native 16D rounds can only be exported with --action-layout 16d.",
+    )
     parser.add_argument(
         "--action-horizon",
         type=int,
@@ -713,6 +739,44 @@ def _annotate_action_chunk_boundaries(frames: list[dict], action_horizon: int) -
         "chunk_truncated_by_episode_end_anchors": int(truncated_total),
     }
 
+def _read_manifest(episode_dir: Path) -> dict:
+    manifest_path = episode_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing manifest: {episode_dir}")
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _source_policy_layout(manifest: dict, episode_dir: Path) -> str:
+    metadata = manifest.get("metadata", {})
+    contract = {
+        "policy_action_layout",
+        "policy_action_dim",
+        "policy_torso_commanded",
+        "raw_action_layout",
+    }
+    audit_key = "policy_torso_audit"
+    if not contract.intersection(metadata) and audit_key not in metadata:
+        # Historical staging used 20D targets and declared no layout metadata.
+        return LAYOUT_20D
+    missing = contract.difference(metadata)
+    if missing:
+        raise ValueError(f"Incomplete R1 Pro action layout metadata at {episode_dir}: missing {sorted(missing)}")
+
+    layout = canonical_layout(metadata["policy_action_layout"])
+    dim = metadata["policy_action_dim"]
+    if type(dim) is not int or dim != physical_dim(layout):
+        raise ValueError(f"policy_action_dim does not match {layout} at {episode_dir}: {dim!r}")
+    if canonical_layout(metadata["raw_action_layout"]) != LAYOUT_20D:
+        raise ValueError(f"Staging must use the raw robot-facing 20D layout: {episode_dir}")
+    if metadata["policy_torso_commanded"] is not (layout == LAYOUT_20D):
+        raise ValueError(f"policy_torso_commanded does not match {layout} at {episode_dir}")
+    if audit_key in metadata and (
+        layout != LAYOUT_16D or metadata[audit_key] != "feedback_only"
+    ):
+        raise ValueError(f"{audit_key} does not match {layout} at {episode_dir}")
+    return layout
+
+
 def load_episode(
     episode_dir: Path,
     *,
@@ -725,10 +789,7 @@ def load_episode(
     allow_dry_run: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Load, fully audit, and stitch one complete accepted behavior trajectory."""
-    manifest_path = episode_dir / "manifest.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"Missing manifest: {episode_dir}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = _read_manifest(episode_dir)
     _validate_manifest_category(episode_dir, manifest, allow_dry_run=allow_dry_run)
     sources, all_refs = _load_raw_sources(episode_dir, manifest)
     merged, summary = _validate_timeline(
@@ -759,19 +820,25 @@ def infer_image_shapes(frame: dict) -> dict[str, tuple[int, ...]]:
     return {camera: read_rgb(root / frame["images"][camera]).shape for camera in CAMERA_FEATURES}
 
 
-def build_features(image_shapes: dict[str, tuple[int, ...]]) -> dict:
+def build_features(
+    image_shapes: dict[str, tuple[int, ...]], action_layout: str = "20d", image_storage: str = "image"
+) -> dict:
+    layout = canonical_layout(action_layout)
+    dim = physical_dim(layout)
+    state_names = STATE_NAMES[8:16] + STATE_NAMES[:8] if layout == LAYOUT_16D else STATE_NAMES
+    action_names = [f"target_{name}" for name in state_names]
     features = {
         feature: {
-            "dtype": "image",
-            "shape": image_shapes[camera],
-            "names": ["height", "width", "channel"],
+            "dtype": image_storage,
+            "shape": (3, *image_shapes[camera][:2]) if image_storage == "video" else image_shapes[camera],
+            "names": ["channels", "height", "width"] if image_storage == "video" else ["height", "width", "channel"],
         }
         for camera, feature in CAMERA_FEATURES.items()
     }
     features.update(
         {
-            "observation.state": {"dtype": "float32", "shape": (20,), "names": STATE_NAMES},
-            "action": {"dtype": "float32", "shape": (20,), "names": ACTION_NAMES},
+            "observation.state": {"dtype": "float32", "shape": (dim,), "names": state_names},
+            "action": {"dtype": "float32", "shape": (dim,), "names": action_names},
             "intervention_flag": {"dtype": "bool", "shape": (1,), "names": None},
             # 0=POLICY, 1=VR/intervention.  Kept explicitly for later action-curve coloring.
             "action_source": {"dtype": "int64", "shape": (1,), "names": ["source_id"]},
@@ -791,6 +858,7 @@ def _write_temporal_frame_sidecar(
     episode_dir: Path,
     manifest: dict,
     frame: dict,
+    source_policy_layout: str,
 ) -> None:
     record = {
         "episode_index": int(episode_index),
@@ -798,6 +866,8 @@ def _write_temporal_frame_sidecar(
         "raw_episode_path": str(episode_dir),
         "category": manifest.get("category"),
         "outcome": manifest.get("outcome"),
+        "policy_action_layout": source_policy_layout,
+        "policy_torso_commanded": source_policy_layout == LAYOUT_20D,
         "timeline_index": int(frame["_timeline_index"]),
         "control_tick_index": int(frame["_control_tick_index"]),
         "monotonic_timestamp_ns": int(frame["_monotonic_timestamp_ns"]),
@@ -841,6 +911,8 @@ def convert_dataset(
     repo_id: str,
     *,
     fps: int = 15,
+    action_layout: str = "20d",
+    image_storage: str = "image",
     action_horizon: int = 50,
     image_writer_threads: int = 8,
     temporal_max_jitter_ms: float = 35.0,
@@ -862,32 +934,54 @@ def convert_dataset(
         raise ValueError("temporal_max_jitter_ms must be non-negative")
     if policy_publish_max_latency_ms <= 0 or intervention_action_future_tolerance_ms < 0:
         raise ValueError("Temporal action tolerances are invalid")
+    if CODEBASE_VERSION != "v2.1":
+        raise RuntimeError(f"R1 Pro RECAP export requires LeRobot v2.1 support, got {CODEBASE_VERSION}")
+    if image_storage not in ("image", "video"):
+        raise ValueError(f"image_storage must be 'image' or 'video', got {image_storage!r}")
+    if image_storage == "video":
+        import av
 
+        # LeRobot v2.1 uses PyAV's encoder, not the system ffmpeg executable.
+        # Fail before creating output; never silently fall back to another codec.
+        try:
+            av.Codec("libsvtav1", "w")
+        except (ValueError, av.error.FFmpegError) as error:
+            raise RuntimeError("AV1 encoder libsvtav1 is unavailable in the current LeRobot/PyAV environment") from error
+
+    layout = canonical_layout(action_layout)
     episode_dirs = discover_episodes(input_root)
-    load_kwargs = dict(
-        fps=fps,
-        temporal_max_jitter_ms=temporal_max_jitter_ms,
-        policy_publish_max_latency_ms=policy_publish_max_latency_ms,
-        intervention_action_future_tolerance_ms=intervention_action_future_tolerance_ms,
-        action_horizon=action_horizon,
-        allow_temporal_gaps=allow_temporal_gaps,
-        allow_dry_run=allow_dry_run,
-    )
+    source_layouts = []
+    for episode_dir in episode_dirs:
+        source_layout = _source_policy_layout(_read_manifest(episode_dir), episode_dir)
+        if source_layout == LAYOUT_16D and layout == LAYOUT_20D:
+            raise ValueError(
+                f"Native 16D policy episode cannot be exported as 20D training targets: {episode_dir}. "
+                "Its policy torso entries are feedback only. Use --action-layout 16d."
+            )
+        source_layouts.append(source_layout)
+    load_kwargs = {
+        "fps": fps,
+        "temporal_max_jitter_ms": temporal_max_jitter_ms,
+        "policy_publish_max_latency_ms": policy_publish_max_latency_ms,
+        "intervention_action_future_tolerance_ms": intervention_action_future_tolerance_ms,
+        "action_horizon": action_horizon,
+        "allow_temporal_gaps": allow_temporal_gaps,
+        "allow_dry_run": allow_dry_run,
+    }
     first_manifest, first_frames = load_episode(episode_dirs[0], **load_kwargs)
     del first_manifest
     image_shapes = infer_image_shapes(first_frames[0])
     dataset = LeRobotDataset.create(
         repo_id=repo_id,
         root=output_root,
-        robot_type="r1pro",
+        robot_type="r1pro_16d" if layout == LAYOUT_16D else "r1pro",
         fps=fps,
-        features=build_features(image_shapes),
-        use_videos=False,
+        features=build_features(image_shapes, layout, image_storage),
+        use_videos=image_storage == "video",
         image_writer_threads=image_writer_threads,
     )
 
     temporal_sidecar_path = output_root / "meta" / "recap_temporal_stitch.jsonl"
-    temporal_sidecar_path.parent.mkdir(parents=True, exist_ok=True)
 
     round_ids: set[int] = set()
     policy_ids: set[str] = set()
@@ -897,9 +991,15 @@ def convert_dataset(
     policy_frames_total = 0
     temporal_summaries: list[dict[str, Any]] = []
 
-    with open(temporal_sidecar_path, "w", encoding="utf-8") as temporal_stream:
-        for episode_index, episode_dir in enumerate(episode_dirs):
+    with contextlib.ExitStack() as resources:
+        resources.callback(dataset.stop_image_writer)
+        temporal_stream = resources.enter_context(open(temporal_sidecar_path, "w", encoding="utf-8"))
+        for episode_index, (episode_dir, source_layout) in enumerate(
+            zip(episode_dirs, source_layouts, strict=True)
+        ):
             manifest, frames = load_episode(episode_dir, **load_kwargs)
+            if _source_policy_layout(manifest, episode_dir) != source_layout:
+                raise ValueError(f"Staging layout changed during conversion: {episode_dir}")
             metadata = manifest.get("metadata", {})
             if "round_id" in metadata:
                 round_ids.add(int(metadata["round_id"]))
@@ -935,8 +1035,8 @@ def convert_dataset(
                 dataset.add_frame(
                     {
                         **images,
-                        "observation.state": np.asarray(frame["state20"], dtype=np.float32),
-                        "action": np.asarray(frame["_behavior_action20"], dtype=np.float32),
+                        "observation.state": robot20_to_policy(frame["state20"], layout),
+                        "action": robot20_to_policy(frame["_behavior_action20"], layout),
                         "intervention_flag": np.asarray([intervention_flag], dtype=np.bool_),
                         "action_source": np.asarray([action_source], dtype=np.int64),
                         "source_segment_index": np.asarray([source_segment_index], dtype=np.int64),
@@ -955,8 +1055,20 @@ def convert_dataset(
                     episode_dir=episode_dir,
                     manifest=manifest,
                     frame=frame,
+                    source_policy_layout=source_layout,
                 )
             dataset.save_episode()
+            if image_storage == "video":
+                # The upstream image writer can swallow a PNG write failure.
+                # Never accept a shorter video that shifts observation/action alignment.
+                for feature in CAMERA_FEATURES.values():
+                    video_path = output_root / dataset.meta.get_video_file_path(episode_index, feature)
+                    with av.open(str(video_path)) as video:
+                        actual_frames = video.streams.video[0].frames
+                    if actual_frames != len(frames):
+                        raise RuntimeError(
+                            f"Encoded video has {actual_frames} frames, expected {len(frames)}: {video_path}"
+                        )
             total_frames += len(frames)
 
     if len(round_ids) > 1:
@@ -976,6 +1088,7 @@ def convert_dataset(
         "intervention_frames": intervention_frames_total,
         "fps": int(fps),
         "action_horizon": int(action_horizon),
+        "image_storage": image_storage,
         "allow_dry_run": bool(allow_dry_run),
         "allow_temporal_gaps": bool(allow_temporal_gaps),
         "temporal_max_jitter_ms": float(temporal_max_jitter_ms),
@@ -985,7 +1098,17 @@ def convert_dataset(
         "timeline_semantics": "active_control_segments_concat",
         "transition_wait_recording": "excluded",
         "final_timestamp_semantics": "frame_index_divided_by_15_after_active_segment_concatenation",
+        # The historical marker describes raw VR targets and gates strict RECAP checks,
+        # not the width/order of actions in the exported training dataset.
         "intervention_action_semantics": "absolute_robot_facing_target20",
+        "raw_action_layout": LAYOUT_20D,
+        "exported_action_layout": layout,
+        "exported_action_semantics": (
+            "absolute_policy_facing_target16"
+            if layout == LAYOUT_16D
+            else "absolute_robot_facing_target20"
+        ),
+        "source_policy_action_layouts": sorted(set(source_layouts)),
         "action_source_semantics": {"0": "policy", "1": "intervention"},
         "source_segment_index_semantics": "increments_at_each_policy_intervention_boundary",
     }
@@ -1041,6 +1164,8 @@ def main() -> None:
         args.output,
         args.repo_id,
         fps=args.fps,
+        action_layout=args.action_layout,
+        image_storage=args.image_storage,
         action_horizon=args.action_horizon,
         image_writer_threads=args.image_writer_threads,
         temporal_max_jitter_ms=args.temporal_max_jitter_ms,

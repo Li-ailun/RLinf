@@ -1,0 +1,3 @@
+# Keep reproducible reports, not derived caches or synthetic image data, in Git.
+cache/
+synthetic16_lerobot/

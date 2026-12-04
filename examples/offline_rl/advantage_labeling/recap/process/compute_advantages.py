@@ -62,11 +62,6 @@ except ModuleNotFoundError:  # lerobot < 0.2
 sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
 
 from rlinf.algorithms.offline.process.advantage import quantile_threshold
-from rlinf.algorithms.offline.process.recap_intervention import (
-    build_intervention_aware_advantages,
-    select_threshold_calibration_scores,
-    validate_intervention_advantage_dataframe,
-)
 from rlinf.algorithms.offline.process.distributed import (
     cleanup_distributed,
     gather_dataframes_to_rank0,
@@ -76,6 +71,11 @@ from rlinf.algorithms.offline.process.distributed import (
 from rlinf.algorithms.offline.process.mixture_config import (
     read_mixture_config,
     write_mixture_config,
+)
+from rlinf.algorithms.offline.process.recap_intervention import (
+    build_intervention_aware_advantages,
+    select_threshold_calibration_scores,
+    validate_intervention_advantage_dataframe,
 )
 from rlinf.data.datasets.recap.utils import (
     decode_image_struct_batch,
@@ -145,6 +145,7 @@ KEY_MAPPINGS = {
         "task": "prompt",
     },
 }
+KEY_MAPPINGS["r1pro_16d"] = KEY_MAPPINGS["r1pro"]
 
 
 def to_numpy(x):

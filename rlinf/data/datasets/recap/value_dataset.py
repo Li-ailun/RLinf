@@ -23,9 +23,10 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 import numpy as np
+import torch
+
 import openpi.models.model as _openpi_model
 import openpi.transforms as _openpi_transforms
-import torch
 
 try:  # lerobot >= 0.2 layout
     from lerobot.datasets.lerobot_dataset import (
@@ -37,15 +38,16 @@ except ModuleNotFoundError:  # lerobot < 0.2
         LeRobotDataset,
         LeRobotDatasetMetadata,
     )
-from openpi.transforms import DataTransformFn
 from torch.utils.data import Dataset
 
+from openpi.transforms import DataTransformFn
 from rlinf.data.storage.lerobot import episode_boundaries
 from rlinf.models.embodiment.openpi.policies import (
     franka_policy,
     libero_policy,
     r1pro_policy,
 )
+from rlinf.utils.r1pro_layout import LAYOUT_16D, LAYOUT_20D, physical_dim
 
 from .common import BaseDataLoaderImpl, ReCapMixtureDataset
 from .utils import (
@@ -61,6 +63,8 @@ _MODEL_TYPE_MAP = {
     "pi05": _openpi_model.ModelType.PI05,
     "pi0_fast": _openpi_model.ModelType.PI0_FAST,
 }
+
+_R1PRO_LAYOUTS = {"r1pro": LAYOUT_20D, "r1pro_16d": LAYOUT_16D}
 
 _REPACK_KEYS = {
     "libero": {
@@ -101,6 +105,7 @@ _REPACK_KEYS = {
         "prompt": "prompt",
     },
 }
+_REPACK_KEYS["r1pro_16d"] = _REPACK_KEYS["r1pro"]
 
 
 @dataclass
@@ -259,6 +264,15 @@ class ValueDataset(Dataset):
                 f"No action key in dataset features: "
                 f"{list(self.dataset_meta.features.keys())}"
             )
+        layout = _R1PRO_LAYOUTS.get(robot_type.lower())
+        if layout is not None:
+            dim = physical_dim(layout)
+            for key in ("observation.state", action_key):
+                shape = tuple(self.dataset_meta.features.get(key, {}).get("shape", ()))
+                if shape != (dim,):
+                    raise ValueError(
+                        f"{robot_type} expects {dim}D {key} with layout {layout}, got shape {shape}"
+                    )
         delta_timestamps = {
             action_key: [t / self.dataset_meta.fps for t in range(action_horizon)]
         }
@@ -351,13 +365,14 @@ class ValueDataset(Dataset):
                     model_type=model_type_enum,
                 )
             )
-        elif robot == "r1pro":
-            if model_action_dim < 20:
+        elif robot in _R1PRO_LAYOUTS:
+            dim = physical_dim(_R1PRO_LAYOUTS[robot])
+            if model_action_dim < dim:
                 raise ValueError(
                     "R1 Pro model_action_dim must be at least its physical "
-                    f"20D width, got {model_action_dim}"
+                    f"{dim}D width, got {model_action_dim}"
                 )
-            transforms_list.append(r1pro_policy.R1ProInputs())
+            transforms_list.append(r1pro_policy.R1ProInputs(state_dim=dim, action_dim=dim))
 
         transforms_list.append(_openpi_transforms.InjectDefaultPrompt(default_prompt))
         transforms_list.append(_openpi_transforms.PadStatesAndActions(model_action_dim))

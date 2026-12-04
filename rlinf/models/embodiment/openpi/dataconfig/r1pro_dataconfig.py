@@ -77,6 +77,12 @@ class LeRobotR1Pro16DDataConfig(LeRobotR1ProDataConfig):
     def create(
         self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig
     ) -> DataConfig:
+        base_config = self.create_base_config(assets_dirs, model_config)
+        r1pro_policy.validate_native_16d_norm_stats(
+            base_config.norm_stats,
+            use_quantiles=base_config.use_quantile_norm,
+            required_keys=("state", "actions"),
+        )
         data_transforms = _transforms.Group(
             inputs=[r1pro_policy.R1ProInputs(state_dim=16, action_dim=16)],
             outputs=[r1pro_policy.R1ProOutputs(action_dim=16)],
@@ -89,7 +95,7 @@ class LeRobotR1Pro16DDataConfig(LeRobotR1ProDataConfig):
             )
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
+            base_config,
             repack_transforms=_transforms.Group(
                 inputs=[
                     _transforms.RepackTransform(

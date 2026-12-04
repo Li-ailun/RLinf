@@ -24,6 +24,8 @@ import numpy as np
 import safetensors.torch
 import torch
 
+from rlinf.utils.r1pro_layout import LAYOUT_16D, LAYOUT_20D, physical_dim
+
 logger = logging.getLogger(__name__)
 
 
@@ -150,7 +152,6 @@ def build_input_transforms(
     """
     import openpi.models.model as _openpi_model
     import openpi.transforms as _openpi_transforms
-
     from rlinf.models.embodiment.openpi.policies import (
         franka_policy,
         libero_policy,
@@ -178,13 +179,19 @@ def build_input_transforms(
             )
         )
 
-    elif env_type == "r1pro":
-        if action_dim < 20:
+    elif env_type in ("r1pro", "r1pro_16d"):
+        layout = LAYOUT_16D if env_type == "r1pro_16d" else LAYOUT_20D
+        dim = physical_dim(layout)
+        if action_dim < dim:
             raise ValueError(
-                f"R1 Pro model action width must be at least 20, got {action_dim}"
+                f"R1 Pro model action width must be at least {dim}, got {action_dim}"
+            )
+        if layout == LAYOUT_16D:
+            r1pro_policy.validate_native_16d_norm_stats(
+                norm_stats, use_quantiles=use_quantile_norm
             )
         input_transforms.append(_openpi_transforms.InjectDefaultPrompt(default_prompt))
-        input_transforms.append(r1pro_policy.R1ProInputs())
+        input_transforms.append(r1pro_policy.R1ProInputs(state_dim=dim, action_dim=dim))
 
     else:
         raise ValueError(f"Unknown environment type: {env_type}")

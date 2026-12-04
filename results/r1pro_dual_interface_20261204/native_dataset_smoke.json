@@ -1,0 +1,70 @@
+{
+  "checkpoint": "/home/lixiang/PROJECT/RLinf/checkpoints/openpi/pi05-r1pro-16d-fp32-7000",
+  "metadata": {
+    "robot": "r1pro",
+    "model_type": "openpi_rlinf",
+    "action_layout": "r1pro_16d_left_first",
+    "physical_action_dim": 16,
+    "model_action_dim": 32,
+    "action_horizon": 50,
+    "num_images": 3,
+    "dtype": "float32",
+    "tf32": false,
+    "compile_mode": "eager"
+  },
+  "load_seconds": 14.083337306998146,
+  "torch": "2.11.0+cu130",
+  "inference": [
+    {
+      "request": "plain_first",
+      "wall_seconds": 0.5760282289993484,
+      "infer_ms": 572.8030379978009,
+      "rtc_enabled": false,
+      "rtc_prefix_len": 0,
+      "rtc_inference_delay": 0,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    },
+    {
+      "request": "plain_repeat",
+      "wall_seconds": 0.42334981900057755,
+      "infer_ms": 421.3063669958501,
+      "rtc_enabled": false,
+      "rtc_prefix_len": 0,
+      "rtc_inference_delay": 0,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    },
+    {
+      "request": "rtc_first",
+      "wall_seconds": 0.6702927020014613,
+      "infer_ms": 667.840984002396,
+      "rtc_enabled": true,
+      "rtc_prefix_len": 34,
+      "rtc_inference_delay": 4,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    },
+    {
+      "request": "rtc_repeat",
+      "wall_seconds": 0.5590117040046607,
+      "infer_ms": 556.4853649993893,
+      "rtc_enabled": true,
+      "rtc_prefix_len": 34,
+      "rtc_inference_delay": 4,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    }
+  ],
+  "sft": {
+    "input": "/home/lixiang/PROJECT/RLinf/results/r1pro_dual_interface_20261204/synthetic16_lerobot",
+    "trainable_scope": "action_in_proj + action_out_proj only; rest frozen",
+    "loss": 26860.0,
+    "grad_norm": 2050.946533203125,
+    "optimizer_step": true,
+    "full_finetune_verified": false,
+    "cfg_verified": false
+  },
+  "peak_gpu_allocated_gib": 13.10900068283081,
+  "status": "PASS"
+}

@@ -1,0 +1,70 @@
+{
+  "checkpoint": "/home/lixiang/PROJECT/RLinf/checkpoints/openpi/pi05-r1pro-16d-fp32-7000",
+  "metadata": {
+    "robot": "r1pro",
+    "model_type": "openpi_rlinf",
+    "action_layout": "r1pro_16d_left_first",
+    "physical_action_dim": 16,
+    "model_action_dim": 32,
+    "action_horizon": 50,
+    "num_images": 3,
+    "dtype": "float32",
+    "tf32": false,
+    "compile_mode": "eager"
+  },
+  "load_seconds": 14.362468411003647,
+  "torch": "2.11.0+cu130",
+  "inference": [
+    {
+      "request": "plain_first",
+      "wall_seconds": 0.6045627870043973,
+      "infer_ms": 602.1085660031531,
+      "rtc_enabled": false,
+      "rtc_prefix_len": 0,
+      "rtc_inference_delay": 0,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    },
+    {
+      "request": "plain_repeat",
+      "wall_seconds": 0.5054232080001384,
+      "infer_ms": 503.3321139999316,
+      "rtc_enabled": false,
+      "rtc_prefix_len": 0,
+      "rtc_inference_delay": 0,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    },
+    {
+      "request": "rtc_first",
+      "wall_seconds": 0.6729518659994937,
+      "infer_ms": 670.3923140012193,
+      "rtc_enabled": true,
+      "rtc_prefix_len": 34,
+      "rtc_inference_delay": 4,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    },
+    {
+      "request": "rtc_repeat",
+      "wall_seconds": 0.5877376349963015,
+      "infer_ms": 585.4989569997997,
+      "rtc_enabled": true,
+      "rtc_prefix_len": 34,
+      "rtc_inference_delay": 4,
+      "rtc_execution_horizon": 10,
+      "cfgrl_guidance_scale": 0.0
+    }
+  ],
+  "sft": {
+    "input": "synthetic observations + absolute actions",
+    "trainable_scope": "action_in_proj + action_out_proj only; rest frozen",
+    "loss": 0.06642026454210281,
+    "grad_norm": 0.37517639994621277,
+    "optimizer_step": true,
+    "full_finetune_verified": false,
+    "cfg_verified": false
+  },
+  "peak_gpu_allocated_gib": 13.110687255859375,
+  "status": "PASS"
+}

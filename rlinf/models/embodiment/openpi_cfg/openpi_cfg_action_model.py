@@ -17,19 +17,20 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
 import numpy as np
-import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
-import openpi.shared.array_typing as at
 import torch
 import torch.nn.functional as F
 from flax import struct
+from torch.utils._pytree import tree_map
+
+import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
+import openpi.shared.array_typing as at
 from openpi import transforms as _transforms
 from openpi.models import model as _model
 from openpi.models.model import Observation as Obs
 from openpi.models.pi0_config import Pi0Config
 from openpi.models_pytorch.pi0_pytorch import PI0Pytorch, make_att_2d_masks
-from torch.utils._pytree import tree_map
-
 from rlinf.models.embodiment.base_policy import BasePolicy
+from rlinf.models.embodiment.openpi_cfg.routing import compute_cfg_routing_masks
 
 ArrayT = TypeVar("ArrayT", bound=torch.Tensor | np.ndarray)
 
@@ -101,63 +102,6 @@ class Observation(Obs[ArrayT]):
 
 
 _VALID_GUIDANCE_TYPES = ("positive", "negative", "no_guide")
-
-
-def compute_cfg_routing_masks(
-    advantage: torch.Tensor,
-    *,
-    positive_only_conditional: bool,
-    unconditional_prob: float,
-    random_values: torch.Tensor | None = None,
-) -> dict[str, torch.Tensor]:
-    """Compute sample routing masks for CFG training.
-
-    Args:
-        advantage: Boolean tensor where True marks positive samples.
-        positive_only_conditional: Route only positive samples to the
-            conditional branch when True.
-        unconditional_prob: Dropout probability for unconditional routing.
-            When ``positive_only_conditional`` is True, applies only to
-            positive samples; otherwise applies to all samples.
-        random_values: Optional pre-sampled uniform noise in ``[0, 1)`` used to
-            make routing deterministic in tests.
-
-    Returns:
-        Dictionary of boolean masks describing how the batch is routed.
-    """
-    advantage = advantage.to(dtype=torch.bool)
-    batch_size = advantage.shape[0]
-    device = advantage.device
-
-    if random_values is None:
-        random_values = torch.rand(batch_size, device=device)
-    else:
-        random_values = random_values.to(device=device)
-
-    positive_mask = advantage
-    negative_mask = ~positive_mask
-
-    if positive_only_conditional:
-        positive_conditional_mask = positive_mask & (random_values > unconditional_prob)
-        negative_conditional_mask = torch.zeros_like(positive_mask)
-    else:
-        guidance_mask = random_values > unconditional_prob
-        positive_conditional_mask = positive_mask & guidance_mask
-        negative_conditional_mask = negative_mask & guidance_mask
-
-    conditional_mask = positive_conditional_mask | negative_conditional_mask
-    positive_unconditional_mask = positive_mask & ~positive_conditional_mask
-    negative_unconditional_mask = negative_mask & ~negative_conditional_mask
-
-    return {
-        "positive_mask": positive_mask,
-        "negative_mask": negative_mask,
-        "conditional_mask": conditional_mask,
-        "positive_conditional_mask": positive_conditional_mask,
-        "positive_unconditional_mask": positive_unconditional_mask,
-        "negative_conditional_mask": negative_conditional_mask,
-        "negative_unconditional_mask": negative_unconditional_mask,
-    }
 
 
 @dataclass(frozen=True)
@@ -775,9 +719,7 @@ class OpenPi0ForCFGActionPrediction(BasePolicy, PI0Pytorch):
             prefix_att_2d_masks_cond = make_att_2d_masks(
                 prefix_pad_masks_cond, prefix_att_masks_cond
             )
-            prefix_position_ids_cond = (
-                torch.cumsum(prefix_pad_masks_cond, dim=1) - 1
-            )
+            prefix_position_ids_cond = torch.cumsum(prefix_pad_masks_cond, dim=1) - 1
             prefix_att_2d_masks_4d_cond = self._prepare_attention_masks_4d(
                 prefix_att_2d_masks_cond
             )

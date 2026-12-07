@@ -443,6 +443,7 @@ def rollout_module(monkeypatch):
 
     class FakeBridge:
         def __init__(self, node, **kwargs):
+            self.config = kwargs["config"]
             self.gate = SimpleNamespace(
                 decide=lambda **kwargs: SimpleNamespace(
                     snapshot=snapshot,
@@ -586,3 +587,204 @@ def test_16d_rollout_discards_previous_generation_and_skips_first_handback_rtc(
     )
     assert transport.requests[1]["state"][7] == 95.0
     assert "rtc" not in transport.requests[2]
+
+
+def test_native_vr_capture_is_recorded_and_exported_without_waist_targets(
+    make_rollout_client, tmp_path
+):
+    import pyarrow.parquet as pq
+    from recap_intervention_core import R1ProActionAssembler
+
+    from myscripts.record_tools import finalize_lerobot_dataset as finalizer
+
+    client = make_rollout_client(_Transport(_NATIVE_META), "--execute", "--sync-infer")
+    try:
+        assert client.bridge.config.action_layout == "r1pro_16d_left_first"
+        client._handle_control_event(client.episode_controller.handle_key("\n"))
+        client._control_timer()
+        now = client._current_tick_monotonic_ns + 66_666_667
+        assembler = R1ProActionAssembler(
+            action_layout=client.bridge.config.action_layout
+        )
+        for name, values in {
+            "left_arm": [11, 12, 13, 14, 15, 16, 17],
+            "left_gripper": [90],
+            "right_arm": [1, 2, 3, 4, 5, 6, 7],
+            "right_gripper": [80],
+        }.items():
+            assembler.update_target(name, values, timestamp_ns=now - 1_000_000)
+        from dataclasses import replace
+
+        capture = replace(assembler.capture_target(now_ns=now), control_generation=2)
+        client.bridge.capture_intervention_action = lambda **kwargs: capture
+        client._current_control_tick_index = 1
+        client._current_tick_monotonic_ns = now
+        client._current_tick_wall_ns += 66_666_667
+        assert client._record_intervention_cycle(
+            now_ns=now, control_generation=2, requested_control_mode=0
+        )
+        client._handle_control_event(client.episode_controller.handle_key("s"))
+        episode_dir = client.episode_writer.finalize_accept(outcome="success")
+        manifest = json.loads((episode_dir / "manifest.json").read_text())
+        assert (
+            manifest["metadata"]["intervention_action_layout"] == "r1pro_16d_left_first"
+        )
+        assert manifest["metadata"]["intervention_torso_audit"] == "feedback_only"
+        frame = json.loads(
+            (episode_dir / "interventions/segment_000/frames.jsonl").read_text()
+        )
+        assert frame["intervention_action20"] == [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            80,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            90,
+            0.25,
+            0.5,
+            0.75,
+            1,
+        ]
+        assert frame["intervention_flag"] is True
+        # Export must not turn native audit waist into target dimensions.
+        with pytest.raises(ValueError, match="16[Dd].*20[Dd]"):
+            finalizer.convert_dataset(
+                tmp_path / "accepted", tmp_path / "wrong20", "test/wrong"
+            )
+        assert finalizer.convert_dataset(
+            tmp_path / "accepted",
+            tmp_path / "lerobot",
+            "test/native_vr",
+            action_layout="16d",
+            image_writer_threads=0,
+        ) == (1, 2)
+        rows = pq.read_table(
+            next((tmp_path / "lerobot/data").rglob("*.parquet"))
+        ).to_pylist()
+        assert rows[1]["action"] == [
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            90,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            80,
+        ]
+        assert len(rows[1]["observation.state"]) == 16
+        assert rows[1]["intervention_flag"] is True
+        assert rows[1]["is_success"] is True
+        assert rows[1]["done"] is True
+    finally:
+        client.episode_writer.close()
+
+
+def test_vr_invalid_capture_logs_reason_without_recording_or_log_flood(
+    make_rollout_client,
+):
+    from recap_intervention_core import ActionCapture
+
+    client = make_rollout_client(_Transport(_NATIVE_META))
+    client.bridge.capture_intervention_action = lambda **kwargs: ActionCapture.invalid(
+        "missing_components:right_arm", source="vr_target16"
+    )
+    messages = []
+    client.get_logger = lambda: SimpleNamespace(warning=messages.append)
+    for now in (1_000_000_000, 1_010_000_000, 3_000_000_000):
+        assert not client._record_intervention_cycle(
+            now_ns=now, control_generation=2, requested_control_mode=0
+        )
+    assert len(messages) == 2
+    assert all("missing_components:right_arm" in text for text in messages)
+    assert client.episode_writer.timeline_frame_count == 0
+
+
+@pytest.mark.parametrize("screwdriver", [False, True])
+def test_native_launch_profile_prefetches_at_15_and_promotes_at_25(
+    monkeypatch, client_module, tmp_path, screwdriver
+):
+    from test_r1pro_dual_interface_launchers import _last_value, _run
+
+    profile = (
+        "run_r1pro_screwdriver_rollout.sh"
+        if screwdriver
+        else "run_r1pro_native16_rollout.sh"
+    )
+    launch = _run(
+        tmp_path,
+        "record_tools",
+        profile,
+        "run_r1pro_recap_rollout.sh",
+        "--round-id",
+        "1",
+        via=("run_r1pro_native16_rollout.sh",) if screwdriver else (),
+    )
+    flags = []
+    for flag in (
+        "--requery-steps",
+        "--async-prefetch-steps",
+        "--rtc-max-inference-delay-steps",
+        "--rtc-execution-horizon",
+    ):
+        flags.extend((flag, _last_value(launch["args"], flag)))
+    transport = _Transport(_NATIVE_META)
+    client = _connect(
+        monkeypatch,
+        client_module,
+        transport,
+        *flags,
+        "--execute",
+        "--disable-action-smoothing",
+        "--disable-publish-smoothing",
+        layout="16d",
+    )
+    _set_observation(client)
+    obs = client._build_obs()
+    client.action_chunk_raw = np.tile(_ROBOT_STATE, (50, 1))
+    client.rtc_latency_max_ms = 527.0
+    scheduled = []
+
+    # Replace only thread dispatch; run the real worker explicitly when the
+    # simulated response arrives, keeping request/queue/promotion logic real.
+    def thread(*, target, args, daemon):
+        return SimpleNamespace(start=lambda: scheduled.append((target, args)))
+
+    monkeypatch.setattr(client_module.threading, "Thread", thread)
+    client.action_index = 14
+    client._control_timer_async(obs, 1.0)
+    assert scheduled == []
+    client._control_timer_async(obs, 1.0 + 1 / 15)
+    assert len(scheduled) == 1
+    worker, worker_args = scheduled[0]
+    assert worker_args[2:] == ("prefetch_at_15", 15)
+    assert worker_args[1]["rtc"]["inference_delay"] == 10
+    assert worker_args[1]["rtc"]["execution_horizon"] == 10
+    worker(*worker_args)
+    client.action_index = 24
+    client._control_timer_async(obs, 1.0 + 10 / 15)
+    assert client.async_switched_count == 0
+    assert client.action_index == 25
+    client._control_timer_async(obs, 1.0 + 11 / 15)
+    assert client.async_switched_count == 1
+    assert client.action_chunk_raw.shape == (40, 20)  # Discard elapsed 25-15=10.
+    assert client.action_index == 1
+    assert len(scheduled) == 1
+    assert client.args.topic_target_torso not in client.publishers

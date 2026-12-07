@@ -22,7 +22,13 @@ from rlinf.models.embodiment.openpi_cfg.cfg_rtc_sampler import (
     RTC_SCHEDULE_ZEROS,
     CfgRtcRequest,
 )
-from rlinf.models.embodiment.openpi_rlinf.rtc_sampler import sample_actions_native_rtc
+from rlinf.models.embodiment.openpi_rlinf.cfg_action_model import (
+    OpenPiPytorchCFGActionModel,
+)
+from rlinf.models.embodiment.openpi_rlinf.rtc_sampler import (
+    sample_actions_native_guided,
+    sample_actions_native_rtc,
+)
 from rlinf.utils.r1pro_layout import LAYOUT_16D
 
 if TYPE_CHECKING:
@@ -37,7 +43,7 @@ _CAMERA_NAMES = ("cam_high", "cam_left_wrist", "cam_right_wrist")
 
 
 class R1ProNativePolicy:
-    """Serve the native eval wrapper without classifier-free guidance."""
+    """Adapt plain native or manifest-loaded native CFG models to R1 Pro wire I/O."""
 
     def __init__(
         self,
@@ -67,6 +73,12 @@ class R1ProNativePolicy:
         self._model = model.to(device).eval().requires_grad_(False)
         self._device = torch.device(device)
         self._num_steps = num_steps
+        self._cfg = isinstance(model, OpenPiPytorchCFGActionModel)
+        self._guidance_scale = (
+            model.guidance_scale
+            if self._cfg and model.guidance_type == "positive"
+            else 0.0
+        )
         self._metadata = {
             "robot": "r1pro",
             "model_type": "openpi_rlinf",
@@ -82,6 +94,12 @@ class R1ProNativePolicy:
             ),
             "compile_mode": "eager",
         }
+        if self._cfg:
+            self._metadata.update(
+                backend="native16-cfg",
+                guidance_type=model.guidance_type,
+                cfgrl_guidance_scale=self._guidance_scale,
+            )
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -97,6 +115,19 @@ class R1ProNativePolicy:
             inputs["actions"] = previous[None]
         processed = self._model.input_transform(inputs)
         model_observation = self._model._observation_dict_to_device(processed)
+        conditional = None
+        if self._guidance_scale:
+            # Tokenizer already saw normalized physical16 state. Reuse the
+            # same processed camera/state tensors and swap the whole token pair.
+            conditional = replace(
+                model_observation,
+                tokenized_prompt=processed["tokenized_positive_guidance_prompt"].to(
+                    self._device
+                ),
+                tokenized_prompt_mask=processed[
+                    "tokenized_positive_guidance_prompt_mask"
+                ].to(self._device),
+            )
 
         if previous is not None:
             # Delta, normalize and pad with the same observation transform;
@@ -133,13 +164,24 @@ class R1ProNativePolicy:
             torch.compiler.set_stance("force_eager"),
             torch.autocast(device_type=self._device.type, enabled=False),
         ):
-            model_actions = sample_actions_native_rtc(
-                self._model.model,
-                model_observation,
-                request,
-                num_steps=self._num_steps,
-                noise=noise_tensor,
-            )
+            if self._cfg:
+                model_actions = sample_actions_native_guided(
+                    self._model.model,
+                    model_observation,
+                    request,
+                    num_steps=self._num_steps,
+                    noise=noise_tensor,
+                    conditional_observation=conditional,
+                    guidance_scale=self._guidance_scale,
+                )
+            else:
+                model_actions = sample_actions_native_rtc(
+                    self._model.model,
+                    model_observation,
+                    request,
+                    num_steps=self._num_steps,
+                    noise=noise_tensor,
+                )
         if model_actions.shape != (1, _ACTION_HORIZON, _MODEL_ACTION_DIM):
             raise RuntimeError(
                 f"Native R1 Pro model returned wrong shape {model_actions.shape}"
@@ -173,7 +215,7 @@ class R1ProNativePolicy:
                 "rtc_prefix_len": request.prefix_length,
                 "rtc_inference_delay": request.inference_delay,
                 "rtc_execution_horizon": request.execution_horizon,
-                "cfgrl_guidance_scale": 0.0,  # No CFG branch in native inference.
+                "cfgrl_guidance_scale": self._guidance_scale,
             },
         }
 

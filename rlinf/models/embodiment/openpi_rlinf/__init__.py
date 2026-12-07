@@ -37,7 +37,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     ``cfg.model_path`` may point at either a new-format base checkpoint
     containing ``model.safetensors`` or an RLinf FSDP SFT checkpoint containing
     ``full_weights.pt``. Model shape comes from YAML; no checkpoint
-    ``config.json`` is read. ``cfg.openpi.task`` selects the SFT, eval, or RL
+    ``config.json`` is read. ``cfg.openpi.task`` selects the SFT, eval, CFG, or RL
     wrapper around the shared Pi0 core.
     """
     import pathlib
@@ -46,7 +46,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     from rlinf.models.embodiment.openpi_rlinf.pi0_model import gemma as pi0_gemma
     from rlinf.models.embodiment.openpi_rlinf.pi0_model.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi_rlinf.utils.cfg_weights import (
+        load_native_cfg_weights,
+    )
     from rlinf.models.embodiment.openpi_rlinf.utils.model_builders import (
+        _build_cfg_model,
         _build_eval_model,
         _build_rl_model,
         _build_sft_model,
@@ -63,6 +67,22 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     )
     embed_precision = OmegaConf.select(model_cfg, "embed_dtype", default="bf16")
     embed_dtype = torch_dtype_from_precision(embed_precision)
+    task = str(OmegaConf.select(model_cfg, "task", default="")).lower()
+    if task not in {"eval", "cfg", "sft", "rl"}:
+        raise ValueError(
+            f"actor.model.openpi.task must be 'eval', 'cfg', 'sft', or 'rl'; got {task!r}"
+        )
+    if task == "cfg" and any(
+        dtype != torch.float32
+        for dtype in (
+            torch_dtype_from_precision(cfg.precision),
+            target_dtype,
+            embed_dtype,
+        )
+    ):
+        raise ValueError(
+            "native CFG requires FP32 model precision, target dtype, and embed_dtype"
+        )
     embed_dtype_name = {
         None: "bfloat16",
         torch.float16: "float16",
@@ -101,7 +121,10 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     pi0_config = Pi0Config(**pi0_kwargs)
     model = pi0_config.create()
     if safetensors_path is not None and full_weights_path is None:
-        load_base_safetensors(model, safetensors_path)
+        if task == "cfg":
+            load_native_cfg_weights(model, safetensors_path)
+        else:
+            load_base_safetensors(model, safetensors_path)
     n_params = sum(param.numel() for param in model.parameters())
     if target_dtype is not None:
         model = model.to(target_dtype)
@@ -110,16 +133,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     action_chunk = int(cfg.num_action_chunks)
     action_env_dim = int(cfg.action_dim)
 
-    task = OmegaConf.select(model_cfg, "task", default=None)
-    if task is None:
-        raise ValueError(
-            "actor.model.openpi.task is required: set it to 'sft', 'rl', or "
-            "'eval' to pick the concrete OpenPI PyTorch model variant."
-        )
-    task = str(task).lower()
-
-    if task == "eval":
-        wrapper = _build_eval_model(
+    if task in {"cfg", "eval"}:
+        builder = _build_cfg_model if task == "cfg" else _build_eval_model
+        wrapper = builder(
             cfg,
             model_cfg,
             model,
@@ -134,7 +150,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             num_steps=num_steps,
             action_env_dim=action_env_dim,
         )
-    elif task == "rl":
+    else:  # rl
         paligemma_width = pi0_gemma.get_config(pi0_config.paligemma_variant).width
         wrapper = _build_rl_model(
             cfg,
@@ -145,13 +161,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             action_env_dim=action_env_dim,
             paligemma_width=paligemma_width,
         )
-    else:
-        raise ValueError(
-            f"actor.model.openpi.task={task!r} is not supported; "
-            "use 'eval', 'sft', or 'rl'."
-        )
-
-    if full_weights_path is not None:
+    if full_weights_path is not None and task == "cfg":
+        load_native_cfg_weights(wrapper, full_weights_path)
+    elif full_weights_path is not None:
         load_full_wrapper_weights(
             wrapper,
             full_weights_path,

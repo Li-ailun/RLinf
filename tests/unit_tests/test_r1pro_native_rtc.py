@@ -402,3 +402,106 @@ def test_native_server_rejects_incompatible_assets(tmp_path, dtype, stats_dim, m
     args = _native_server_args(tmp_path, dtype=dtype, stats_dim=stats_dim)
     with pytest.raises(ValueError, match=match):
         serve_r1pro_policy.build_policy(args)
+
+
+def _screwdriver_server_args(tmp_path):
+    args = _native_server_args(tmp_path)
+    stats_dir = args.checkpoint_dir / "lixiang/hang_screwdriver_on_tool_rack_16d"
+    stats = normalize.NormStats(
+        mean=np.full(16, 2.0),
+        std=np.full(16, 3.0),
+        q01=np.full(16, -2.0),
+        q99=np.full(16, 4.0),
+    )
+    normalize.save(stats_dir, {"state": stats, "actions": stats})
+    return serve_r1pro_policy.parse_args(
+        [
+            "--backend",
+            "native16",
+            "--checkpoint-dir",
+            str(args.checkpoint_dir),
+            "--assets-dir",
+            str(args.assets_dir),
+            "--norm-stats-path",
+            str(stats_dir / "norm_stats.json"),
+            "--default-prompt",
+            "hang screwdriver on tool rack",
+            "--device",
+            "cpu",
+        ]
+    )
+
+
+def test_native_server_explicit_stats_reach_loader_not_plates(tmp_path, monkeypatch):
+    from rlinf.models.embodiment import openpi_rlinf
+    from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+
+    args = _screwdriver_server_args(tmp_path)
+
+    def tiny_model_loader(cfg):
+        assert cfg.openpi_data.norm_stats_path == str(args.norm_stats_path)
+        assert cfg.precision == cfg.openpi.embed_dtype == "fp32"
+        assert cfg.action_dim == 16
+        assert cfg.openpi.model_action_dim == 32
+        assert cfg.num_action_chunks == 50
+        # Exercise the actual data factory too: legacy plates stats exist but
+        # contain zeros, whereas the requested screwdriver stats contain twos.
+        train_cfg = get_openpi_config(
+            cfg.openpi.config_name,
+            model_path=cfg.model_path,
+            data_kwargs={"norm_stats_path": str(args.norm_stats_path)},
+        )
+        data_cfg = train_cfg.data.create(train_cfg.assets_dirs, train_cfg.model)
+        np.testing.assert_array_equal(data_cfg.norm_stats["state"].mean, [2.0] * 16)
+        np.testing.assert_array_equal(data_cfg.norm_stats["actions"].q99, [4.0] * 16)
+        return _wrapper()
+
+    monkeypatch.setattr(openpi_rlinf, "get_model", tiny_model_loader)
+    policy = serve_r1pro_policy.build_policy(args)
+    assert args.default_prompt == "hang screwdriver on tool rack"
+    assert policy.metadata["physical_action_dim"] == 16
+
+
+@pytest.mark.parametrize(
+    "invalid", ["missing", "directory", "other_name", "20d", "nan"]
+)
+def test_native_server_rejects_bad_explicit_stats_without_fallback(tmp_path, invalid):
+    args = _screwdriver_server_args(tmp_path)
+    if invalid == "missing":
+        args.norm_stats_path = tmp_path / "missing/norm_stats.json"
+    elif invalid == "directory":
+        args.norm_stats_path = args.norm_stats_path.parent
+    elif invalid == "other_name":
+        other = args.norm_stats_path.with_name("different.json")
+        other.write_text(args.norm_stats_path.read_text())
+        args.norm_stats_path = other
+    else:
+        dim = 20 if invalid == "20d" else 16
+        stats = normalize.NormStats(
+            mean=np.full(dim, np.nan if invalid == "nan" else 0.0),
+            std=np.ones(dim),
+            q01=-np.ones(dim),
+            q99=np.ones(dim),
+        )
+        normalize.save(args.norm_stats_path.parent, {"state": stats, "actions": stats})
+    with pytest.raises((ValueError, FileNotFoundError), match="norm.stats"):
+        serve_r1pro_policy.build_policy(args)
+
+
+@pytest.mark.parametrize("backend", ["cfg20", "native16-cfg"])
+def test_explicit_stats_cannot_bypass_other_backends_asset_contract(backend, capsys):
+    with pytest.raises(SystemExit) as exc:
+        serve_r1pro_policy.parse_args(
+            [
+                "--backend",
+                backend,
+                "--checkpoint-dir",
+                ".",
+                "--assets-dir",
+                ".",
+                "--norm-stats-path",
+                "norm_stats.json",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "--norm-stats-path is only supported for native16" in capsys.readouterr().err

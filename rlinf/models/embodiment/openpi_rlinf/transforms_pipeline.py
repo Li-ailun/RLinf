@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import pathlib
+from collections.abc import Callable
 from typing import Any, Sequence
 
 
@@ -25,6 +26,7 @@ def build_openpi_transforms(
     *,
     norm_stats_dir: str | None = None,
     norm_stats_asset_id: str | None = None,
+    model_input_transforms_factory: Callable[[Any], Sequence] | None = None,
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
 
@@ -43,7 +45,6 @@ def build_openpi_transforms(
     import openpi.shared.download as download
     import openpi.transforms as transforms
     from openpi.training import checkpoints as _checkpoints
-
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
     train_config = get_openpi_config(
@@ -94,7 +95,11 @@ def build_openpi_transforms(
         transforms.InjectDefaultPrompt(None),
         *data_config.data_transforms.inputs,
         transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
-        *data_config.model_transforms.inputs,
+        *(
+            model_input_transforms_factory(data_config)
+            if model_input_transforms_factory is not None
+            else data_config.model_transforms.inputs
+        ),
     ]
     output_transforms = [
         *data_config.model_transforms.outputs,

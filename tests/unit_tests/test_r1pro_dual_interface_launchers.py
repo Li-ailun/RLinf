@@ -9,15 +9,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _run(tmp_path, folder, profile, delegate, *args):
+def _run(tmp_path, folder, profile, delegate, *args, via=(), overrides=None):
     destination = tmp_path / "myscripts" / folder
     destination.mkdir(parents=True)
-    (destination / profile).write_text(
-        (ROOT / "myscripts" / folder / profile).read_text()
-    )
+    for script in (profile, *via):
+        source = ROOT / "myscripts" / folder / script
+        assert source.is_file(), f"Missing task launcher: {source}"
+        (destination / script).write_text(source.read_text())
     (destination / delegate).write_text(
         "#!/usr/bin/env bash\nexec python3 -c 'import json,os,sys; "
         'print(json.dumps({"args":sys.argv[1:], "prompt":os.environ.get("PROMPT"), '
@@ -28,6 +31,7 @@ def _run(tmp_path, folder, profile, delegate, *args):
         for key, value in os.environ.items()
         if key not in {"PROMPT", "ROLLOUT_ROOT", "R1PRO_NATIVE_CHECKPOINT"}
     }
+    env.update(overrides or {})
     result = subprocess.run(
         ["bash", str(destination / profile), *args],
         env=env,
@@ -36,6 +40,106 @@ def _run(tmp_path, folder, profile, delegate, *args):
         text=True,
     )
     return json.loads(result.stdout)
+
+
+def _last_value(argv, flag):
+    index = len(argv) - 1 - argv[::-1].index(flag)
+    return argv[index + 1]
+
+
+def test_screwdriver_server_binds_checkpoint_stats_and_warmup_prompt(tmp_path):
+    result = _run(
+        tmp_path,
+        "inference_tools",
+        "run_r1pro_screwdriver_server.sh",
+        "run_r1pro_policy_server.sh",
+        "--port",
+        "8007",
+        via=("run_r1pro_native16_server.sh",),
+    )
+    argv = result["args"]
+    checkpoint = str(tmp_path / "checkpoints/openpi/pi05-r1pro-16d-fp32-b394-3000")
+    assert argv[:2] == [checkpoint, checkpoint]
+    assert _last_value(argv, "--norm-stats-path") == (
+        checkpoint + "/lixiang/hang_screwdriver_on_tool_rack_16d/norm_stats.json"
+    )
+    assert _last_value(argv, "--default-prompt") == "hang screwdriver on tool rack"
+    assert _last_value(argv, "--backend") == "native16"
+    assert "--no-torch-compile-model-components" in argv
+    assert _last_value(argv, "--port") == "8007"
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_screwdriver_collector_reuses_native_controls_and_separates_data(
+    tmp_path, execute
+):
+    result = _run(
+        tmp_path,
+        "record_tools",
+        "run_r1pro_screwdriver_rollout.sh",
+        "run_r1pro_recap_rollout.sh",
+        "--round-id",
+        "1",
+        *(["--execute"] if execute else []),
+        via=("run_r1pro_native16_rollout.sh",),
+    )
+    argv = result["args"]
+    for flag, value in {
+        "--policy-id": "pi05-r1pro-16d-fp32-b394-3000",
+        "--policy-layout": "16d",
+        "--rate-hz": "15",
+        "--requery-steps": "25",
+        "--async-prefetch-steps": "15",
+        "--rtc-max-inference-delay-steps": "10",
+        "--rtc-execution-horizon": "10",
+        "--smooth-transition-steps": "4",
+        "--publish-smooth-alpha": "0.36",
+        "--gripper-debounce-steps": "7",
+        "--gripper-reversal-lock-steps": "7",
+        "--round-id": "1",
+    }.items():
+        assert _last_value(argv, flag) == value
+    assert "--enable-client-smoothing" in argv
+    assert "--enable-gripper-stabilizer" in argv
+    assert argv.count("--execute") == int(execute)
+    assert result["prompt"] == "hang screwdriver on tool rack"
+    assert result["root"] == str(
+        tmp_path / "datasets/r1pro_recap_screwdriver_b394_3000"
+    )
+
+
+def test_screwdriver_profiles_preserve_explicit_overrides(tmp_path):
+    server = _run(
+        tmp_path,
+        "inference_tools",
+        "run_r1pro_screwdriver_server.sh",
+        "run_r1pro_policy_server.sh",
+        "--norm-stats-path",
+        "/custom/norm_stats.json",
+        "--default-prompt",
+        "custom task",
+        via=("run_r1pro_native16_server.sh",),
+        overrides={"R1PRO_NATIVE_CHECKPOINT": "/custom/checkpoint"},
+    )
+    assert server["args"][:2] == ["/custom/checkpoint"] * 2
+    assert _last_value(server["args"], "--norm-stats-path") == "/custom/norm_stats.json"
+    assert _last_value(server["args"], "--default-prompt") == "custom task"
+    collector = _run(
+        tmp_path,
+        "record_tools",
+        "run_r1pro_screwdriver_rollout.sh",
+        "run_r1pro_recap_rollout.sh",
+        "--policy-id",
+        "custom-policy",
+        "--requery-steps",
+        "30",
+        via=("run_r1pro_native16_rollout.sh",),
+        overrides={"PROMPT": "custom task", "ROLLOUT_ROOT": "/custom/data"},
+    )
+    assert _last_value(collector["args"], "--policy-id") == "custom-policy"
+    assert _last_value(collector["args"], "--requery-steps") == "30"
+    assert collector["prompt"] == "custom task"
+    assert collector["root"] == "/custom/data"
 
 
 def test_native_server_profile_selects_fp32_backend_without_hf_compile(tmp_path):
@@ -71,8 +175,9 @@ def test_native_collector_explicit_formal_defaults_and_no_implicit_execute(tmp_p
     for flag, value in {
         "--policy-layout": "16d",
         "--rate-hz": "15",
-        "--requery-steps": "20",
-        "--async-prefetch-steps": "16",
+        "--requery-steps": "25",
+        "--async-prefetch-steps": "15",
+        "--rtc-max-inference-delay-steps": "10",
         "--rtc-execution-horizon": "10",
         "--smooth-transition-steps": "4",
         "--publish-smooth-alpha": "0.36",

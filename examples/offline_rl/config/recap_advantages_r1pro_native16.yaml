@@ -1,0 +1,42 @@
+defaults:
+  - model/recap_value_model@advantage.model
+  - _self_
+advantage:
+  value_checkpoint: ${oc.env:RLINF_VALUE_CHECKPOINT}
+  batch_size: 4
+  flush_interval: 16
+  num_dataloader_workers_per_gpu: 0
+  prefetch_factor: 2
+  discount_next_value: true
+  positive_quantile: 0.3
+  tag: ${oc.env:RLINF_RECAP_TAG,round_001}
+  returns_tag: ${oc.env:RLINF_RETURNS_TAG,${oc.env:RLINF_RECAP_TAG,round_001}}
+  model:
+    critic_expert_variant: gemma_1m
+    siglip_path: ${oc.env:RLINF_SIGLIP_PATH,${oc.env:REPO_PATH}/checkpoints/recap/siglip2-so400m-patch14-224}
+    gemma3_path: ${oc.env:RLINF_GEMMA3_PATH,${oc.env:REPO_PATH}/checkpoints/recap/gemma-3-270m}
+    tokenizer_path: ${advantage.model.gemma3_path}
+data:
+  return_min: ${oc.decode:${oc.env:RLINF_RETURN_MIN}}
+  return_max: ${oc.decode:${oc.env:RLINF_RETURN_MAX}}
+  robot_type: r1pro_16d
+  model_type: pi05
+  train_data_paths:
+    - dataset_path: ${oc.env:RLINF_NATIVE_DATASET_PATH}
+      robot_type: r1pro_16d
+      type: rollout
+      weight: 1.0
+  advantage_lookahead_step: 10
+  gamma: 1.0
+distributed:
+  enabled: false
+  backend: nccl
+  timeout: 3600
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:REPO_PATH}/examples/offline_rl/config/
+  job:
+    chdir: false

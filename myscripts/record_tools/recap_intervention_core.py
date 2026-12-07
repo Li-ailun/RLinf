@@ -7,21 +7,36 @@
 This module deliberately contains only the pieces RECAP needs:
 1. interpret /vr_pose control_mode as POLICY or INTERVENTION/VR,
 2. fail closed when the mode heartbeat is stale,
-3. assemble one strict absolute 20D intervention_action from the physical VR target topics.
+3. assemble a strict 16D/20D intervention_action from the corresponding VR target topics.
 
 It contains no SetFlow policy shadow-action logic, no shadow inference, and no correction-window builder.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 import dataclasses
 import enum
+import sys
 import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+# ROS uses a separate Python environment; importing rlinf would pull in
+# training dependencies. Match the inference client's lightweight helper load.
+_LAYOUT_DIR = Path(__file__).resolve().parents[2] / "rlinf/utils"
+if str(_LAYOUT_DIR) not in sys.path:
+    sys.path.append(str(_LAYOUT_DIR))
+
+from r1pro_layout import (  # noqa: E402
+    LAYOUT_16D,
+    LAYOUT_20D,
+    canonical_layout,
+    physical_dim,
+)
 
 R1PRO_ACTION_DIM = 20
 R1PRO_COMPONENT_DIMS: dict[str, int] = {
@@ -215,7 +230,7 @@ class VRInterventionGate:
 
 @dataclasses.dataclass(frozen=True)
 class ActionCapture:
-    """One strict absolute 20D intervention_action."""
+    """One strict absolute intervention_action in the configured physical layout."""
 
     values: np.ndarray | None
     valid: bool
@@ -238,9 +253,17 @@ class _TimedComponent:
 
 
 class R1ProActionAssembler:
-    """Assemble strict absolute intervention_action = [R arm, R grip, L arm, L grip, torso]."""
+    """Capture native left-first 16D or legacy right-first 20D VR targets."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, action_layout: str = LAYOUT_20D) -> None:
+        self.action_layout = canonical_layout(action_layout)
+        self.action_dim = physical_dim(self.action_layout)
+        self.component_order = (
+            ("left_arm", "left_gripper", "right_arm", "right_gripper")
+            if self.action_layout == LAYOUT_16D
+            else R1PRO_COMPONENT_ORDER
+        )
+        self.source = f"vr_target{self.action_dim}"
         self._lock = threading.RLock()
         self._targets: dict[str, _TimedComponent] = {}
 
@@ -278,10 +301,10 @@ class R1ProActionAssembler:
         current_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         with self._lock:
             targets = dict(self._targets)
-        missing = [name for name in R1PRO_COMPONENT_ORDER if name not in targets]
+        missing = [name for name in self.component_order if name not in targets]
         if missing:
-            return ActionCapture.invalid(f"missing_components:{','.join(missing)}", source="vr_target20")
-        timestamps = {name: targets[name].timestamp_ns for name in R1PRO_COMPONENT_ORDER}
+            return ActionCapture.invalid(f"missing_components:{','.join(missing)}", source=self.source)
+        timestamps = {name: targets[name].timestamp_ns for name in self.component_order}
         oldest = min(timestamps.values())
         newest = max(timestamps.values())
         age_seconds = max(0.0, (current_ns - oldest) / 1e9)
@@ -289,21 +312,21 @@ class R1ProActionAssembler:
         if age_seconds > max_age_seconds:
             return ActionCapture.invalid(
                 f"stale_components:age={age_seconds:.6f}s>max={max_age_seconds:.6f}s",
-                source="vr_target20",
+                source=self.source,
             )
         if skew_seconds > max_skew_seconds:
             return ActionCapture.invalid(
                 f"unsynchronized_components:skew={skew_seconds:.6f}s>max={max_skew_seconds:.6f}s",
-                source="vr_target20",
+                source=self.source,
             )
-        action = np.concatenate([targets[name].values for name in R1PRO_COMPONENT_ORDER]).astype(np.float32)
-        if action.shape != (R1PRO_ACTION_DIM,):
-            return ActionCapture.invalid(f"assembled_shape:{action.shape}", source="vr_target20")
+        action = np.concatenate([targets[name].values for name in self.component_order]).astype(np.float32)
+        if action.shape != (self.action_dim,):
+            return ActionCapture.invalid(f"assembled_shape:{action.shape}", source=self.source)
         return ActionCapture(
             values=action,
             valid=True,
             strict_training_valid=True,
-            source="vr_target20",
+            source=self.source,
             reason=None,
             timestamp_ns=newest,
             component_timestamps_ns=timestamps,

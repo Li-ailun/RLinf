@@ -6,20 +6,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import contextlib
 import dataclasses
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-
 from recap_intervention_core import (
+    R1PRO_WAIST_MODE,
     ActionCapture,
     ModeTransition,
     PolicyPublishResult,
-    R1PRO_WAIST_MODE,
     R1ProActionAssembler,
     VRInterventionGate,
     VRInterventionStateMachine,
@@ -41,6 +40,7 @@ class R1ProVRRosConfig:
     require_switch_service: bool = True
     target_max_age_seconds: float = 0.2
     target_max_skew_seconds: float = 0.1
+    action_layout: str = "20d"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,7 +67,7 @@ class R1ProRecapVRBridge:
         self.config = config or R1ProVRRosConfig()
         self.state_machine = VRInterventionStateMachine()
         self.gate = VRInterventionGate(self.state_machine)
-        self.action_assembler = R1ProActionAssembler()
+        self.action_assembler = R1ProActionAssembler(action_layout=self.config.action_layout)
         self._transition_callback = transition_callback
         self._mode_ack_callback = mode_ack_callback
         self._control_override_lock = threading.RLock()
@@ -88,6 +88,7 @@ class R1ProRecapVRBridge:
             raise ValueError("target freshness limits are invalid")
 
         try:
+            from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
             from sensor_msgs.msg import JointState
             from std_msgs.msg import Float64
             from teleoperation_msg_ros2.msg import VrPose
@@ -99,6 +100,14 @@ class R1ProRecapVRBridge:
 
         self._joint_state_type = JointState
         self._float64_type = Float64
+        # A BEST_EFFORT reader accepts both RELIABLE and BEST_EFFORT writers.
+        # VOLATILE avoids replaying durable pre-takeover targets as fresh data.
+        # This changes only observation subscriptions, never command publishers.
+        self._target_qos = QoSProfile(
+            depth=self.config.qos_depth,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
         self._switch_service_type = SwitchControlModeVR
         self._mode_client = node.create_client(SwitchControlModeVR, self.config.switch_control_mode_service)
         if self.config.require_switch_service and not self._mode_client.wait_for_service(
@@ -110,6 +119,11 @@ class R1ProRecapVRBridge:
             node.create_subscription(VrPose, self.config.vr_pose_topic, self._vr_pose_callback, self.config.qos_depth)
         )
         self._create_target_subscriptions()
+        self.node.get_logger().info(
+            f"[intervention] layout={self.action_assembler.action_layout}, "
+            f"required_components={','.join(self.action_assembler.component_order)}, "
+            "target_qos=best_effort/volatile"
+        )
 
     @staticmethod
     def _joint_positions(message: Any, count: int) -> np.ndarray | None:
@@ -143,7 +157,7 @@ class R1ProRecapVRBridge:
                 self.action_assembler.update_target(name, values, timestamp_ns=timestamp_ns)
 
         self._subscriptions.append(
-            self.node.create_subscription(self._joint_state_type, topic, callback, self.config.qos_depth)
+            self.node.create_subscription(self._joint_state_type, topic, callback, self._target_qos)
         )
 
     def _subscribe_gripper(self, topic: str, name: str) -> None:
@@ -168,7 +182,7 @@ class R1ProRecapVRBridge:
                 self.action_assembler.update_target(name, values, timestamp_ns=timestamp_ns)
 
         self._subscriptions.append(
-            self.node.create_subscription(ros_type, topic, callback, self.config.qos_depth)
+            self.node.create_subscription(ros_type, topic, callback, self._target_qos)
         )
 
     def _create_target_subscriptions(self) -> None:
@@ -176,7 +190,8 @@ class R1ProRecapVRBridge:
         self._subscribe_gripper(self.config.target_gripper_right_topic, "right_gripper")
         self._subscribe_joint(self.config.target_arm_left_topic, "left_arm", 7)
         self._subscribe_gripper(self.config.target_gripper_left_topic, "left_gripper")
-        self._subscribe_joint(self.config.target_torso_topic, "torso", 4)
+        if "torso" in self.action_assembler.component_order:
+            self._subscribe_joint(self.config.target_torso_topic, "torso", 4)
 
     def _desired_service_target(self, snapshot: Any) -> bool | None:
         """Return the hardware control target for the current collector state.
@@ -259,7 +274,7 @@ class R1ProRecapVRBridge:
                 self._ack_generation = generation
                 self._ack_timestamp_ns = timestamp_ns
                 # The intervention cache is intentionally empty at the VR ACK boundary.
-                # Therefore the first valid 20D intervention_action can only be assembled
+                # Therefore the first valid intervention_action can only be assembled
                 # from target callbacks observed after the hardware switched to VR control.
                 if target is True:
                     self.action_assembler.clear_targets()
@@ -304,14 +319,14 @@ class R1ProRecapVRBridge:
         with self._control_override_lock:
             decision = self.gate.decide(now_ns=now_ns)
             if self._policy_override_reason is not None:
-                return ActionCapture.invalid("control_override_active", source="vr_target20")
+                return ActionCapture.invalid("control_override_active", source=self.action_assembler.source)
             if not decision.intervention_active:
-                return ActionCapture.invalid("vr_intervention_inactive", source="vr_target20")
+                return ActionCapture.invalid("vr_intervention_inactive", source=self.action_assembler.source)
             if self.config.require_switch_service and not self.is_mode_acknowledged(
                 use_vr_mode=True,
                 control_generation=decision.snapshot.generation,
             ):
-                return ActionCapture.invalid("vr_mode_not_acknowledged", source="vr_target20")
+                return ActionCapture.invalid("vr_mode_not_acknowledged", source=self.action_assembler.source)
             capture = self.action_assembler.capture_target(
                 now_ns=now_ns,
                 max_age_seconds=self.config.target_max_age_seconds,

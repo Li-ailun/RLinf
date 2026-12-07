@@ -33,7 +33,12 @@ from rlinf.data.datasets.recap.cfg_model import (
     AdvantagePreservingDataset,
     CFGDataLoaderImpl,
     CfgMixtureDataset,
-    TokenizePromptWithGuidance,
+    build_cfg_model_transforms,
+)
+from rlinf.data.datasets.recap.native_cfg import (
+    is_native_cfg,
+    load_native_advantages,
+    validate_native_cfg_dataset,
 )
 from rlinf.data.datasets.recap.utils import (
     cast_image_features,
@@ -64,6 +69,14 @@ class FSDPCfgWorker(FSDPSftWorker):
     """
 
     def __init__(self, cfg: DictConfig):
+        if is_native_cfg(cfg):
+            from rlinf.utils.r1pro_native_cfg_checkpoint import (
+                validate_native_cfg_training_config,
+            )
+
+            validate_native_cfg_training_config(cfg)
+            torch.set_float32_matmul_precision("highest")
+            torch.backends.cudnn.allow_tf32 = False
         Worker.__init__(self)
         FSDPModelManager.__init__(self, cfg.actor, self._world_size, self._rank)
 
@@ -91,6 +104,52 @@ class FSDPCfgWorker(FSDPSftWorker):
         self.global_step = 0
         self._data_epoch = 0
         self._data_iter_offset = 0
+
+    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        if is_native_cfg(self.cfg):
+            from rlinf.utils.r1pro_native_cfg_checkpoint import (
+                validate_native_cfg_training_inputs,
+            )
+
+            validate_native_cfg_training_inputs(
+                self.cfg.actor.model, self.cfg.data, self._native_cfg_training_inputs
+            )
+        super().save_checkpoint(save_path, step)
+        if is_native_cfg(self.cfg):
+            from rlinf.utils.r1pro_native_cfg_checkpoint import (
+                save_native_cfg_cursor,
+                save_native_cfg_metadata,
+            )
+
+            if self._rank == 0:
+                save_native_cfg_metadata(
+                    Path(save_path),
+                    self.cfg.actor.model,
+                    self.cfg.data,
+                    expected_inputs=self._native_cfg_training_inputs,
+                    optim_cfg=self.cfg.actor.optim,
+                )
+            save_native_cfg_cursor(self, Path(save_path), step=step)
+
+    def load_checkpoint(self, load_path: str) -> None:
+        if is_native_cfg(self.cfg):
+            from rlinf.utils.r1pro_native_cfg_checkpoint import (
+                validate_native_cfg_resume,
+            )
+
+            validate_native_cfg_resume(
+                Path(load_path),
+                self.cfg.actor.model,
+                self.cfg.data,
+                self.cfg.actor.optim,
+            )
+        super().load_checkpoint(load_path)
+        if is_native_cfg(self.cfg):
+            from rlinf.utils.r1pro_native_cfg_checkpoint import (
+                restore_native_cfg_cursor,
+            )
+
+            restore_native_cfg_cursor(self, Path(load_path))
 
     @staticmethod
     def _load_advantages_lookup(
@@ -140,12 +199,23 @@ class FSDPCfgWorker(FSDPSftWorker):
             import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
         import openpi.training.data_loader as openpi_data_loader
         import openpi.transforms as transforms
-
         from rlinf.data.storage.lerobot import resolve_lerobot_dataset_root
         from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
 
         data_cfg = self.cfg.get("data", {})
         openpi_cfg = self.cfg.actor.model.openpi
+        native = is_native_cfg(self.cfg)
+        if native:
+            from rlinf.utils.r1pro_native_cfg_checkpoint import (
+                capture_native_cfg_training_inputs,
+                validate_native_cfg_initialization,
+                validate_native_cfg_training_inputs,
+            )
+
+            validate_native_cfg_initialization(self.cfg.actor.model)
+            training_inputs = capture_native_cfg_training_inputs(
+                self.cfg.actor.model, data_cfg
+            )
         advantage_tag = data_cfg.get("advantage_tag", None)
 
         datasets_config = data_cfg.get("train_data_paths", [])
@@ -161,8 +231,11 @@ class FSDPCfgWorker(FSDPSftWorker):
             model_path=self.cfg.actor.model.model_path,
             batch_size=self.cfg.actor.micro_batch_size * self._world_size,
             repo_id=first_path,
+            data_kwargs=(self.cfg.actor.model.get("openpi_data") if native else None),
         )
         data_config = config.data.create(config.assets_dirs, config.model)
+        if native and data_config.norm_stats is None:
+            raise ValueError("Native CFG requires explicit matching 16D norm stats")
 
         model_transforms = self._build_model_transforms(data_config)
         norm_stats = data_config.norm_stats or {}
@@ -173,6 +246,12 @@ class FSDPCfgWorker(FSDPSftWorker):
             dataset_root = resolve_lerobot_dataset_root(data_path)
             episodes = ds_config.get("episodes")
             weight = ds_config.get("weight", 1.0)
+            if native:
+                if ds_config.get("type") != "rollout":
+                    raise ValueError(
+                        "Native CFG mixed R1 Pro data must have type=rollout"
+                    )
+                validate_native_cfg_dataset(dataset_root)
 
             dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(
                 data_path, root=dataset_root
@@ -214,7 +293,11 @@ class FSDPCfgWorker(FSDPSftWorker):
                 base_dataset, transforms_list
             )
 
-            advantages_lookup = self._load_advantages_lookup(data_path, advantage_tag)
+            advantages_lookup = (
+                load_native_advantages(dataset_root, advantage_tag, episodes)
+                if native
+                else self._load_advantages_lookup(data_path, advantage_tag)
+            )
             if self._rank == 0:
                 adv_filename = (
                     f"advantages_{advantage_tag}.parquet"
@@ -251,33 +334,21 @@ class FSDPCfgWorker(FSDPSftWorker):
             combined_dataset, config, openpi_data_loader
         )
 
-        data_loader = CFGDataLoaderImpl(data_config, torch_data_loader)
+        data_loader = CFGDataLoaderImpl(data_config, torch_data_loader, native=native)
+        if native and not len(data_loader):
+            raise ValueError(
+                "Native CFG dataset must contain at least one full micro batch"
+            )
+        if native:
+            validate_native_cfg_training_inputs(
+                self.cfg.actor.model, data_cfg, training_inputs
+            )
+            self._native_cfg_training_inputs = training_inputs
         return data_loader, data_loader.data_config()
 
     def _build_model_transforms(self, data_config: Any) -> list:
         """Replace TokenizePrompt with TokenizePromptWithGuidance in model transforms."""
-        tokenizer = None
-        for t in data_config.model_transforms.inputs:
-            if hasattr(t, "tokenizer"):
-                tokenizer = t.tokenizer
-                break
-
-        if tokenizer is None:
-            raise ValueError("Cannot find tokenizer in model_transforms")
-
-        model_transforms = []
-        for t in data_config.model_transforms.inputs:
-            if type(t).__name__ == "TokenizePrompt":
-                model_transforms.append(
-                    TokenizePromptWithGuidance(
-                        tokenizer=tokenizer,
-                        discrete_state_input=getattr(t, "discrete_state_input", False),
-                    )
-                )
-            else:
-                model_transforms.append(t)
-
-        return model_transforms
+        return build_cfg_model_transforms(data_config)
 
     def _fix_episode_data_index(self, dataset: Any, episodes: list) -> None:
         """Fix LeRobotDataset episode_data_index when using specific episodes.
@@ -318,13 +389,15 @@ class FSDPCfgWorker(FSDPSftWorker):
         batch_size = config.batch_size
         sampler = None
 
-        if torch.distributed.is_initialized():
+        native = is_native_cfg(self.cfg)
+        if torch.distributed.is_initialized() or native:
             sampler = torch.utils.data.distributed.DistributedSampler(
                 dataset,
                 num_replicas=self._world_size,
                 rank=self._rank,
                 shuffle=shuffle,
                 drop_last=True,
+                seed=int(self.cfg.data.get("seed", 42)) if native else 0,
             )
             local_batch_size = batch_size // self._world_size
         else:
@@ -333,7 +406,11 @@ class FSDPCfgWorker(FSDPSftWorker):
         # Use data config overrides if available, otherwise fall back to OpenPI defaults.
         data_cfg = self.cfg.get("data", {})
         num_workers = int(data_cfg.get("num_workers", config.num_workers))
-        return torch.utils.data.DataLoader(
+        generator = None
+        if native:
+            generator = torch.Generator()
+            generator.manual_seed(int(data_cfg.get("seed", 42)) + self._rank)
+        loader = torch.utils.data.DataLoader(
             dataset,
             batch_size=local_batch_size,
             shuffle=(sampler is None and shuffle),
@@ -342,8 +419,12 @@ class FSDPCfgWorker(FSDPSftWorker):
             num_workers=num_workers,
             pin_memory=True,
             prefetch_factor=4 if num_workers > 0 else None,
-            persistent_workers=num_workers > 0,
+            persistent_workers=num_workers > 0 and not native,
+            generator=generator,
         )
+        if native:
+            loader.native_seed = int(data_cfg.get("seed", 42)) + self._rank
+        return loader
 
     def run_training(self):
         """Run one training step with advantage-based CFG guidance."""
@@ -354,7 +435,9 @@ class FSDPCfgWorker(FSDPSftWorker):
                     self.load_optimizer(self.device)
 
             self.model.train()
-            if hasattr(self.model, "gradient_checkpointing_disable"):
+            if not is_native_cfg(self.cfg) and hasattr(
+                self.model, "gradient_checkpointing_disable"
+            ):
                 self.model.gradient_checkpointing_disable()
 
             assert (
@@ -560,6 +643,12 @@ class FSDPCfgWorker(FSDPSftWorker):
 
         if hasattr(self.model, "set_global_step"):
             self.model.set_global_step(global_step)
+
+        if is_native_cfg(self.cfg):
+            # Only actual iterator exhaustion advances native epochs. Deriving
+            # them from rounded optimizer steps loses remainder batches and
+            # overwrites the exact cursor restored from a checkpoint.
+            return
 
         loader_len = len(self.data_loader)
         if loader_len == 0:

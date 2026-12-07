@@ -1,0 +1,26 @@
+model_type: openpi_rlinf
+precision: fp32
+is_lora: false
+num_action_chunks: 50
+action_dim: 16
+use_proprio: true
+num_steps: 10
+add_value_head: false
+openpi:
+  task: cfg
+  config_name: pi05_r1pro_16d_delta
+  embed_dtype: fp32
+  num_images_in_input: 3
+  action_chunk: ${..num_action_chunks}
+  action_env_dim: ${..action_dim}
+  num_steps: ${..num_steps}
+  model_action_dim: 32
+  paligemma_variant: gemma_2b
+  action_expert_variant: gemma_300m
+  max_token_len: 200
+  discrete_state_input: true
+  train_expert_only: true
+  positive_only_conditional: true
+  unconditional_prob: 0.1
+  guidance_type: positive
+  cfgrl_guidance_scale: 1.0

@@ -50,19 +50,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the standalone R1 Pro policy server arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
-    parser.add_argument("--assets-dir", type=Path, required=True)
-    parser.add_argument("--backend", choices=["cfg20", "native16"], default="cfg20")
+    parser.add_argument(
+        "--assets-dir",
+        type=Path,
+        help="Required for cfg20/native16. native16-cfg uses only bundled assets.",
+    )
+    parser.add_argument(
+        "--norm-stats-path",
+        type=Path,
+        help=(
+            "Explicit norm_stats.json for plain native16 only. If omitted, "
+            "use the existing plates-and-cups asset under --assets-dir."
+        ),
+    )
+    parser.add_argument(
+        "--backend", choices=["cfg20", "native16", "native16-cfg"], default="cfg20"
+    )
     parser.add_argument(
         "--config-name", help="Override the backend's OpenPI config name."
     )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--guidance-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--guidance-scale",
+        type=float,
+        help="Override CFG velocity scale (native16-cfg default: manifest).",
+    )
     parser.add_argument(
         "--guidance-type",
         choices=["positive", "negative", "no_guide"],
-        default="positive",
+        help="Override CFG branch (native16-cfg default: manifest).",
     )
     parser.add_argument("--num-steps", type=int, default=10)
     parser.add_argument(
@@ -100,7 +118,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--default-prompt", help="Task prompt used to warm up the model."
     )
     args = parser.parse_args(argv)
-    if args.backend == "native16":
+    if args.norm_stats_path is not None and args.backend != "native16":
+        parser.error("--norm-stats-path is only supported for native16")
+    if args.backend != "native16-cfg":
+        if args.assets_dir is None:
+            parser.error("--assets-dir is required for cfg20 and native16")
+        if args.guidance_scale is None:
+            args.guidance_scale = 1.0
+        if args.guidance_type is None:
+            args.guidance_type = "positive"
+    if args.backend in ("native16", "native16-cfg"):
         if args.config_name is None:
             args.config_name = _NATIVE_CONFIG
         if args.default_prompt is None:
@@ -115,18 +142,60 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def build_policy(args: argparse.Namespace) -> R1ProCfgPolicy | R1ProNativePolicy:
     """Load only the requested inference backend and its separate norm assets."""
+    if args.num_steps <= 0:
+        raise ValueError("--num-steps must be positive")
+    if args.backend == "native16-cfg":
+        # Manifest validation must inspect the selected actor before resolving
+        # a weight-file symlink that could point into another round.
+        return _build_native_cfg_policy(args, args.checkpoint_dir)
     checkpoint_dir = args.checkpoint_dir.expanduser().resolve()
     assets_dir = args.assets_dir.expanduser().resolve()
     if not checkpoint_dir.is_dir():
         raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
     if not assets_dir.is_dir():
         raise FileNotFoundError(f"Assets directory not found: {assets_dir}")
-    if args.num_steps <= 0:
-        raise ValueError("--num-steps must be positive")
 
     if args.backend == "native16":
         return _build_native_policy(args, checkpoint_dir, assets_dir)
     return _build_cfg_policy(args, checkpoint_dir, assets_dir)
+
+
+def _build_native_cfg_policy(
+    args: argparse.Namespace, checkpoint: Path
+) -> R1ProNativePolicy:
+    """Require trained CFG identity and use its bound assets, never a base fallback."""
+    from rlinf.models.embodiment.openpi_rlinf import get_model
+    from rlinf.models.embodiment.openpi_rlinf.r1pro_policy_adapter import (
+        R1ProNativePolicy,
+    )
+    from rlinf.models.embodiment.openpi_rlinf.rtc_sampler import validate_guidance_scale
+    from rlinf.utils.r1pro_native_cfg_checkpoint import load_native_cfg_metadata
+
+    if args.assets_dir is not None:
+        raise ValueError(
+            "Do not pass --assets-dir: native16-cfg requires bundled norm stats"
+        )
+    if args.torch_compile_sample_actions or args.torch_compile_model_components:
+        raise ValueError("native16-cfg requires eager FP32 inference")
+    if args.config_name != _NATIVE_CONFIG:
+        raise ValueError(f"native16-cfg requires --config-name {_NATIVE_CONFIG}")
+    if args.guidance_type == "negative":
+        raise ValueError("Positive-only native CFG does not support negative guidance")
+    if args.guidance_scale is not None:
+        validate_guidance_scale(args.guidance_scale)
+    cfg = load_native_cfg_metadata(checkpoint)
+    if args.guidance_type is not None:
+        cfg.openpi.guidance_type = args.guidance_type
+    if args.guidance_scale is not None:
+        cfg.openpi.cfgrl_guidance_scale = args.guidance_scale
+    cfg.num_steps = args.num_steps
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cudnn.allow_tf32 = False
+    policy = R1ProNativePolicy(
+        get_model(cfg), device=args.device, num_steps=args.num_steps
+    )
+    logging.info("Native CFG actor %s: %s", cfg.model_path, policy.metadata)
+    return policy
 
 
 def _build_native_policy(
@@ -171,11 +240,25 @@ def _build_native_policy(
                 )
 
     stats_path = assets_dir / _NATIVE_ASSET_ID / "norm_stats.json"
+    if args.norm_stats_path is not None:
+        stats_path = args.norm_stats_path.expanduser().absolute()
+        # Downstream OpenPI loaders always open parent/norm_stats.json. Check
+        # the selected name before resolving any file symlink, so validation
+        # and the actual transforms cannot accidentally read different files.
+        if stats_path.name != "norm_stats.json":
+            raise ValueError("--norm-stats-path must name a norm_stats.json file")
+        if not stats_path.is_file():
+            raise FileNotFoundError(f"Native norm stats file not found: {stats_path}")
     stats = normalize.load(stats_path.parent)
     for key in ("state", "actions"):
         for field in ("mean", "std", "q01", "q99"):
             values = getattr(stats.get(key), field, None)
-            if values is None or values.shape != (16,) or not np.isfinite(values).all():
+            if (
+                values is None
+                or values.shape != (16,)
+                or not np.issubdtype(values.dtype, np.number)
+                or not np.isfinite(values).all()
+            ):
                 raise ValueError(
                     f"Native norm stats {key}.{field} must contain 16 finite values"
                 )
@@ -193,7 +276,13 @@ def _build_native_policy(
     policy = R1ProNativePolicy(
         get_model(cfg), device=args.device, num_steps=args.num_steps
     )
-    logging.info("Native R1 Pro inference: %s", policy.metadata)
+    logging.info(
+        "Native R1 Pro inference: checkpoint=%s norm_stats=%s warmup_prompt=%r %s",
+        checkpoint_dir,
+        stats_path,
+        args.default_prompt,
+        policy.metadata,
+    )
     return policy
 
 

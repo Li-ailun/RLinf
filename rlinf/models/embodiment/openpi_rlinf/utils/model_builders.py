@@ -19,6 +19,7 @@
 builders here, each of which wraps the core in the concrete variant:
 
 * :func:`_build_eval_model` → :class:`OpenPiPytorchEvalActionModel`
+* :func:`_build_cfg_model`  → :class:`OpenPiPytorchCFGActionModel`
 * :func:`_build_sft_model`  → :class:`OpenPiPytorchSFTActionModel`
 * :func:`_build_rl_model`   → :class:`OpenPiPytorchRLActionModel`
 
@@ -93,6 +94,53 @@ def _build_eval_model(
     )
     eval_model.setup_wrappers(input_transforms, output_transforms)
     return eval_model
+
+
+def _build_cfg_model(cfg, model_cfg, model, *, num_steps, action_chunk, action_env_dim):
+    """Install the native eval pipeline, replacing only the model prompt tokenizer."""
+    from omegaconf import OmegaConf
+
+    from rlinf.data.datasets.recap.cfg_model import build_cfg_model_transforms
+    from rlinf.models.embodiment.openpi_rlinf.cfg_action_model import (
+        OpenPiPytorchCFGActionModel,
+    )
+    from rlinf.models.embodiment.openpi_rlinf.transforms_pipeline import (
+        build_openpi_transforms,
+    )
+
+    config_name = OmegaConf.select(model_cfg, "config_name")
+    if not config_name:
+        raise ValueError("actor.model.openpi.config_name is required for task='cfg'")
+    if OmegaConf.select(model_cfg, "use_rlt", default=False):
+        raise ValueError("native CFG is parameter-free; use_rlt must be false")
+    cfg_model = OpenPiPytorchCFGActionModel(
+        model,
+        num_steps=num_steps,
+        action_env_dim=action_env_dim,
+        action_chunk=action_chunk,
+        config_name=str(config_name),
+        state_indices=OmegaConf.select(model_cfg, "state_indices"),
+        unconditional_prob=OmegaConf.select(
+            model_cfg, "unconditional_prob", default=0.1
+        ),
+        positive_only_conditional=OmegaConf.select(
+            model_cfg, "positive_only_conditional", default=True
+        ),
+        guidance_type=OmegaConf.select(model_cfg, "guidance_type", default="positive"),
+        guidance_scale=OmegaConf.select(model_cfg, "cfgrl_guidance_scale", default=1.0),
+        train_expert_only=OmegaConf.select(
+            model_cfg, "train_expert_only", default=False
+        ),
+    )
+    cfg_model.setup_wrappers(
+        *build_openpi_transforms(
+            cfg.model_path,
+            str(config_name),
+            data_kwargs=_resolve_data_kwargs(cfg),
+            model_input_transforms_factory=build_cfg_model_transforms,
+        )
+    )
+    return cfg_model
 
 
 def _build_sft_model(

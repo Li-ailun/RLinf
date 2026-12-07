@@ -5,12 +5,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PROMPT="${PROMPT:-stack the plates and cups}"
 export ROLLOUT_ROOT="${ROLLOUT_ROOT:-${REPO_ROOT}/datasets/r1pro_recap_native16}"
-echo "[native16] FP32 eager timing is not validated for the 4-step prefetch window; see toolkits/recap_r1pro/DUAL_INTERFACE.md. Dry-run still connects to ROS services." >&2
+echo "[native16] Default timing: prefetch at 15, planned handoff at 25: 10 steps (0.667 s at 15 Hz); verify live latency and effective CLI settings. Dry-run still connects to ROS services." >&2
 exec bash "${REPO_ROOT}/myscripts/record_tools/run_r1pro_recap_rollout.sh" \
   --policy-id pi05-r1pro-16d-fp32-7000 \
   --rate-hz 15 \
-  --requery-steps 20 \
-  --async-prefetch-steps 16 \
+  --requery-steps 25 \
+  --async-prefetch-steps 15 \
+  --rtc-max-inference-delay-steps 10 \
   --rtc-execution-horizon 10 \
   --enable-client-smoothing \
   --smooth-transition-steps 4 \

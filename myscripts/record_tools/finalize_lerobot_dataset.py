@@ -201,8 +201,10 @@ def _validate_source_labels(record: dict, source: str, *, where: str) -> tuple[b
         )
     return intervention_flag, action_source
 
+
 def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str, int], dict], set[tuple[str, int]]]:
     """Load every active POLICY/intervention source frame into one reference map."""
+    intervention_layout = _source_intervention_layout(manifest, episode_dir)
     sources: dict[tuple[str, int], dict] = {}
     all_refs: set[tuple[str, int]] = set()
 
@@ -280,8 +282,10 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
                 raise ValueError(f"Intervention generation mismatch at {segment_dir}:{expected_index}")
             if int(frame.get("intervention_segment_index", -1)) != expected_segment_index:
                 raise ValueError(f"Intervention segment label mismatch at {segment_dir}:{expected_index}")
-            _validate_vector20(frame, "state20", where=where)
+            state = _validate_vector20(frame, "state20", where=where)
             intervention_action = _validate_vector20(frame, "intervention_action20", where=where)
+            if intervention_layout == LAYOUT_16D and not np.array_equal(intervention_action[16:], state[16:]):
+                raise ValueError(f"Native intervention torso audit must equal same-frame feedback at {where}")
             _validate_images(frame, segment_dir, where=where)
             key = _source_key(source_file, expected_index)
             if key in sources:
@@ -306,6 +310,7 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
             "A pure teleoperation episode is a demonstration, not a correction episode."
         )
     return sources, all_refs
+
 
 def _validate_manifest_category(episode_dir: Path, manifest: dict, *, allow_dry_run: bool) -> None:
     outcome = manifest.get("outcome", manifest.get("decision"))
@@ -684,6 +689,7 @@ def _validate_timeline(
     }
     return merged, summary
 
+
 def _annotate_action_chunk_boundaries(frames: list[dict], action_horizon: int) -> dict[str, Any]:
     """Audit H-step chunks; POLICY<->intervention boundaries remain valid supervision."""
     if action_horizon <= 0:
@@ -739,6 +745,7 @@ def _annotate_action_chunk_boundaries(frames: list[dict], action_horizon: int) -
         "chunk_truncated_by_episode_end_anchors": int(truncated_total),
     }
 
+
 def _read_manifest(episode_dir: Path) -> dict:
     manifest_path = episode_dir / "manifest.json"
     if not manifest_path.is_file():
@@ -774,6 +781,26 @@ def _source_policy_layout(manifest: dict, episode_dir: Path) -> str:
         layout != LAYOUT_16D or metadata[audit_key] != "feedback_only"
     ):
         raise ValueError(f"{audit_key} does not match {layout} at {episode_dir}")
+    return layout
+
+
+def _source_intervention_layout(manifest: dict, episode_dir: Path) -> str:
+    """Validate physical VR targets independently of their raw20 storage container."""
+    metadata = manifest.get("metadata", {})
+    layout_key, audit_key = "intervention_action_layout", "intervention_torso_audit"
+    if layout_key not in metadata:
+        if audit_key in metadata:
+            raise ValueError(f"intervention audit is missing action layout at {episode_dir}")
+        # Historical native-policy episodes could still capture all 20 VR targets.
+        return LAYOUT_20D
+    layout = canonical_layout(metadata[layout_key])
+    if layout != _source_policy_layout(manifest, episode_dir):
+        raise ValueError(f"intervention action layout must match policy layout at {episode_dir}")
+    if layout == LAYOUT_16D:
+        if metadata.get(audit_key) != "feedback_only":
+            raise ValueError(f"Native intervention torso audit must be feedback_only at {episode_dir}")
+    elif audit_key in metadata:
+        raise ValueError(f"20D intervention cannot use torso audit instead of targets at {episode_dir}")
     return layout
 
 
@@ -850,6 +877,7 @@ def build_features(
     )
     return features
 
+
 def _write_temporal_frame_sidecar(
     stream,
     *,
@@ -867,6 +895,8 @@ def _write_temporal_frame_sidecar(
         "category": manifest.get("category"),
         "outcome": manifest.get("outcome"),
         "policy_action_layout": source_policy_layout,
+        "intervention_action_layout": _source_intervention_layout(manifest, episode_dir),
+        "intervention_torso_audit": manifest.get("metadata", {}).get("intervention_torso_audit"),
         "policy_torso_commanded": source_policy_layout == LAYOUT_20D,
         "timeline_index": int(frame["_timeline_index"]),
         "control_tick_index": int(frame["_control_tick_index"]),
@@ -904,6 +934,7 @@ def _write_temporal_frame_sidecar(
         "chunk_truncated_by_episode_end": bool(frame["_chunk_truncated_by_episode_end"]),
     }
     stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+
 
 def convert_dataset(
     input_root: Path,
@@ -951,8 +982,11 @@ def convert_dataset(
     layout = canonical_layout(action_layout)
     episode_dirs = discover_episodes(input_root)
     source_layouts = []
+    source_intervention_layouts = []
     for episode_dir in episode_dirs:
-        source_layout = _source_policy_layout(_read_manifest(episode_dir), episode_dir)
+        manifest = _read_manifest(episode_dir)
+        source_layout = _source_policy_layout(manifest, episode_dir)
+        source_intervention_layouts.append(_source_intervention_layout(manifest, episode_dir))
         if source_layout == LAYOUT_16D and layout == LAYOUT_20D:
             raise ValueError(
                 f"Native 16D policy episode cannot be exported as 20D training targets: {episode_dir}. "
@@ -1098,8 +1132,9 @@ def convert_dataset(
         "timeline_semantics": "active_control_segments_concat",
         "transition_wait_recording": "excluded",
         "final_timestamp_semantics": "frame_index_divided_by_15_after_active_segment_concatenation",
-        # The historical marker describes raw VR targets and gates strict RECAP checks,
-        # not the width/order of actions in the exported training dataset.
+        # Historical compatibility marker gates strict RECAP checks. Physical
+        # target width/order is declared separately below and in the per-frame
+        # sidecar; native16 raw20 torso slots are feedback-only audit values.
         "intervention_action_semantics": "absolute_robot_facing_target20",
         "raw_action_layout": LAYOUT_20D,
         "exported_action_layout": layout,
@@ -1109,6 +1144,7 @@ def convert_dataset(
             else "absolute_robot_facing_target20"
         ),
         "source_policy_action_layouts": sorted(set(source_layouts)),
+        "source_intervention_action_layouts": sorted(set(source_intervention_layouts)),
         "action_source_semantics": {"0": "policy", "1": "intervention"},
         "source_segment_index_semantics": "increments_at_each_policy_intervention_boundary",
     }

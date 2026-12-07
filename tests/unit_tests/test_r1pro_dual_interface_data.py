@@ -243,6 +243,29 @@ def test_r1pro_legacy_default_export_keeps_20d_right_first_and_waist(tmp_path):
     assert provenance["exported_action_layout"] == "r1pro_20d_right_first"
 
 
+@pytest.mark.parametrize("fault", ["missing_audit", "layout_mismatch", "waist_target"])
+def test_native_vr_audit_contract_fails_closed(tmp_path, fault):
+    staging = _stage(tmp_path / "staging", native=True)
+    episode = staging / "correction/success/episode000"
+    manifest_path = episode / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["metadata"].update(
+        intervention_action_layout="r1pro_16d_left_first",
+        intervention_torso_audit="feedback_only",
+    )
+    if fault == "missing_audit":
+        del manifest["metadata"]["intervention_torso_audit"]
+    elif fault == "layout_mismatch":
+        manifest["metadata"]["intervention_action_layout"] = "20d"
+    manifest_path.write_text(json.dumps(manifest))
+    # The fixture's intervention torso is a target, not matching its feedback.
+    # Even correct native metadata must reject that as a forged audit contract.
+    with pytest.raises(
+        ValueError, match="intervention.*(audit|layout)|torso.*feedback"
+    ):
+        finalizer.load_episode(episode)
+
+
 def test_r1pro_native_value_loader_joins_rollout_returns(native_export):
     compute_returns.process_dataset(
         native_export, None, "rollout", gamma=0.5, failure_reward=-5, num_workers=1

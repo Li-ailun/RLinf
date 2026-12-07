@@ -1,0 +1,12 @@
+defaults:
+  - recap_compute_returns
+  - _self_
+data:
+  train_data_paths:
+    - dataset_path: ${oc.env:RLINF_NATIVE_DATASET_PATH}
+      type: rollout
+  dataset_type: rollout
+  gamma: 1.0
+  failure_reward: -300.0
+  tag: ${oc.env:RLINF_RETURNS_TAG,${oc.env:RLINF_RECAP_TAG,round_001}}
+  num_workers: 4

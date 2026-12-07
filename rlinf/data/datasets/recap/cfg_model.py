@@ -23,10 +23,6 @@ from typing import Any, Iterator
 import numpy as np
 import torch
 
-from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
-    Observation as CFGObservation,
-)
-
 from .common import BaseDataLoaderImpl, ReCapMixtureDataset
 
 logger = logging.getLogger(__name__)
@@ -38,11 +34,15 @@ def _coerce_single_bool(value: Any) -> bool:
     if isinstance(value, np.ndarray):
         flat = value.reshape(-1)
         if flat.size != 1:
-            raise ValueError(f"Expected one boolean value, got ndarray shape={value.shape}")
+            raise ValueError(
+                f"Expected one boolean value, got ndarray shape={value.shape}"
+            )
         value = flat[0]
     elif isinstance(value, (list, tuple)):
         if len(value) != 1:
-            raise ValueError(f"Expected one boolean value, got sequence length={len(value)}")
+            raise ValueError(
+                f"Expected one boolean value, got sequence length={len(value)}"
+            )
         value = value[0]
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
@@ -172,7 +172,9 @@ class AdvantagePreservingDataset:
         else:
             for idx in sorted(self._intervention_indices):
                 sample = self._base_dataset[idx]
-                if "advantage" not in sample or not _coerce_single_bool(sample["advantage"]):
+                if "advantage" not in sample or not _coerce_single_bool(
+                    sample["advantage"]
+                ):
                     negative.append(idx)
 
         if negative:
@@ -219,7 +221,9 @@ class AdvantagePreservingDataset:
                 advantage = bool(advantage.item())
             sample["advantage"] = advantage
 
-        if raw_idx in self._intervention_indices and not _coerce_single_bool(sample["advantage"]):
+        if raw_idx in self._intervention_indices and not _coerce_single_bool(
+            sample["advantage"]
+        ):
             raise ValueError(
                 f"[AdvantagePreservingDataset] Intervention raw_idx={raw_idx} became negative "
                 "after dataset transforms. Refusing CFG training."
@@ -230,9 +234,35 @@ class AdvantagePreservingDataset:
 class CFGDataLoaderImpl(BaseDataLoaderImpl):
     """DataLoader wrapper that yields CFG training tuples."""
 
+    def __init__(self, data_config: Any, data_loader: Any, *, native: bool = False):
+        super().__init__(data_config, data_loader)
+        self.native = native
+        self._epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = epoch
+        super().set_epoch(epoch)
+
     def __iter__(self) -> Iterator[tuple[Any, Any, torch.Tensor]]:
+        if self.native and getattr(self._data_loader, "generator", None) is not None:
+            self._data_loader.generator.manual_seed(
+                self._data_loader.native_seed + self._epoch
+            )
         for batch in self._data_loader:
-            observation = CFGObservation.from_dict(batch)
+            if self.native:
+                # Native Pi0 expects HWC images and must select the guidance
+                # tokens BEFORE constructing its ordinary Observation.
+                observation = {
+                    key: value
+                    for key, value in batch.items()
+                    if key not in ("actions", "advantage")
+                }
+            else:
+                from rlinf.models.embodiment.openpi_cfg.openpi_cfg_action_model import (
+                    Observation as CFGObservation,
+                )
+
+                observation = CFGObservation.from_dict(batch)
             actions = batch["actions"]
 
             advantage = batch["advantage"]
@@ -289,3 +319,25 @@ class CfgMixtureDataset(ReCapMixtureDataset):
     """Mixture of multiple datasets with weighted sampling for CFG-RL training."""
 
     mixture_name = "CfgMixtureDataset"
+
+
+def build_cfg_model_transforms(data_config: Any) -> list:
+    """Use identical state-aware guidance tokenization in training and serving."""
+    result = []
+    replacements = 0
+    for transform in data_config.model_transforms.inputs:
+        if type(transform).__name__ == "TokenizePrompt":
+            result.append(
+                TokenizePromptWithGuidance(
+                    tokenizer=transform.tokenizer,
+                    discrete_state_input=getattr(
+                        transform, "discrete_state_input", False
+                    ),
+                )
+            )
+            replacements += 1
+        else:
+            result.append(transform)
+    if replacements != 1:
+        raise ValueError("CFG requires exactly one TokenizePrompt model transform")
+    return result

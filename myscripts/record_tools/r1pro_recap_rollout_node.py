@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import os
 import sys
 import threading
 import time
@@ -18,8 +17,15 @@ import numpy as np
 
 _TOOLKIT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TOOLKIT_DIR))
+_LAYOUT_DIR = _TOOLKIT_DIR.parents[1] / "rlinf/utils"
+if str(_LAYOUT_DIR) not in sys.path:
+    sys.path.append(str(_LAYOUT_DIR))
 
-from episode_staging_writer import EpisodeStagingWriter, ensure_round_manifest, recover_partial_episodes  # noqa: E402
+from episode_staging_writer import (  # noqa: E402
+    EpisodeStagingWriter,
+    ensure_round_manifest,
+    recover_partial_episodes,
+)
 from keyboard_episode_controller import (  # noqa: E402
     ControlAction,
     EpisodeDisposition,
@@ -27,6 +33,7 @@ from keyboard_episode_controller import (  # noqa: E402
     EpisodePhase,
     TerminalKeyReader,
 )
+from r1pro_layout import policy_to_robot20  # noqa: E402
 from recap_intervention_core import ControlPhase  # noqa: E402
 from recap_vr_bridge import R1ProRecapVRBridge, R1ProVRRosConfig  # noqa: E402
 
@@ -147,6 +154,7 @@ def _make_rollout_client_class(base_module):
             self._emergency_active = False
 
             bridge_config = R1ProVRRosConfig(
+                action_layout=self.policy_layout,
                 gripper_target_type=args.gripper_target_type,
                 service_wait_seconds=float(mode_service_wait_seconds),
                 require_switch_service=not allow_missing_mode_service,
@@ -256,9 +264,23 @@ def _make_rollout_client_class(base_module):
                 and capture.values is not None
                 and capture.control_generation == control_generation
             ):
+                if now_ns - self._last_intervention_rejection_log_ns >= 1_000_000_000:
+                    self._last_intervention_rejection_log_ns = now_ns
+                    reason = capture.reason or "invalid_capture_or_control_generation"
+                    self.get_logger().warning(
+                        f"[intervention] waiting for valid {self.policy_action_dim}D targets: "
+                        f"{reason}; expected_generation={control_generation}, "
+                        f"capture_generation={capture.control_generation}"
+                    )
                 return False
             obs = self._build_obs()
             try:
+                # Capture is in the model's physical layout. Raw staging keeps
+                # its historical robot20 container; native16 torso slots are
+                # observed feedback only, never targets or exported labels.
+                action20 = policy_to_robot20(
+                    capture.values, self.policy_layout, torso_feedback=obs["state"][16:20]
+                )
                 self.episode_writer.start_intervention_segment(
                     control_generation=control_generation,
                     started_at_ns=self._current_tick_wall_ns,
@@ -267,7 +289,7 @@ def _make_rollout_client_class(base_module):
                 self.episode_writer.append_intervention_frame(
                     images={name: np.asarray(image).copy() for name, image in obs["images"].items()},
                     state20=np.asarray(obs["state"], dtype=np.float32),
-                    intervention_action20=np.asarray(capture.values, dtype=np.float32),
+                    intervention_action20=action20,
                     timestamp_ns=self._current_tick_wall_ns,
                     monotonic_timestamp_ns=self._current_tick_monotonic_ns,
                     control_tick_index=self._current_control_tick_index,
@@ -420,7 +442,13 @@ def _make_rollout_client_class(base_module):
                     "timeline_semantics": "active_control_segments_concat",
                     "transition_wait_recording": "excluded",
                     "episode_boundary_semantics": "S_or_F_immediately_seals_recording_before_reset",
-                    "intervention_action_semantics": "mode0_absolute_robot_facing_target20",
+                    "intervention_action_layout": self.policy_layout,
+                    "intervention_action_semantics": (
+                        "mode0_absolute_robot_facing_target20"
+                        if self.policy_torso_commanded
+                        else "mode0_absolute_target16_in_robot20_with_feedback_only_torso"
+                    ),
+                    **({"intervention_torso_audit": "feedback_only"} if not self.policy_torso_commanded else {}),
                     "intervention_record_rate_hz": float(self.args.rate_hz),
                     "temporal_stitch_rate_hz": float(self.args.rate_hz),
                     "temporal_stitch_clock": "monotonic_ns_for_segment_and_transition_audit",

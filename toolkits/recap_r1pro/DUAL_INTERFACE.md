@@ -61,7 +61,7 @@ bash myscripts/record_tools/run_r1pro_native16_rollout.sh \
 
 ## 导出LeRobot v2.1
 
-只转换真实执行后accepted的数据，使用新的输出目录：
+2026-12-08：只转换真实执行后保留在 `accepted/` 的数据。首次运行创建输出；同轮同 policy 补录后，重跑原命令即可增量追加，不需要新参数或新目录。未对正式数据执行转换。
 
 ```bash
 cd /home/lixiang/PROJECT/RLinf
@@ -76,11 +76,18 @@ cd /home/lixiang/PROJECT/RLinf
 
 `--image-storage video`对齐OpenPI的LeRobot v2.1视频布局：每个episode每路相机一个AV1 MP4，数值和标签另存Parquet。使用当前LeRobot的`libsvtav1 / yuv420p / CRF30 / GOP2`默认编码设置；视频有损压缩，但state/action保持float32、标签和索引不变。保留采集分辨率与指定fps，不增加缩放或抽帧。适用于16D和20D。
 
-为兼容旧命令，不传该选项仍是原`image`模式。需要小体积数据集时务必加`--image-storage video`。原始accepted staging不会删除；LeRobot仅清理新输出目录中已编码的临时PNG。每个视频编码后校验帧数，异常直接报错、不静默改编码器；中断或失败会留下不完整输出目录，检查后换一个新输出路径重试，不会覆盖历史数据。编码器来自PyAV，无须修改系统ffmpeg或Python环境。实际压缩比例依画面内容和episode长度而异，正式数据转换未在此次自动测试中执行。
+不传 `--image-storage` 仍默认为 `image`；需要小体积数据集时，首次导出就指定 `video`，续转不能切换。原始 `accepted/` 不会删除；LeRobot 仅清理本次暂存范围内已编码的临时 PNG。每个新视频编码后校验帧数，异常直接报错，不静默改编码器。编码器来自 PyAV，无须修改系统 ffmpeg 或 Python 环境。实际压缩比例依画面内容和 episode 长度而异。
 
 视频模式新增9项回归测试：真实AV1编码/解码、RGB顺序、逐帧PTS、16D/20D数值及标签与image模式一致、原始文件哈希不变、编码失败/少帧拒绝、分辨率变化拒绝，以及现有ValueDataset与SFT loader读取。加入这些测试后的相关CPU回归为131通过、1个既有可选依赖跳过。
 
 native16回合禁止导出20D：未发布的腰部反馈不能伪造为训练动作。历史20D可维持默认20D导出，也可显式投影16D。不同布局使用不同目录和匹配norm stats；不完整或矛盾的来源标记会报错。dry-run默认拒绝用于训练导出。
+
+- **只追加新数据。** 既有输出须是由本转换器生成的完整、兼容 LeRobot v2.1。按原始 episode 的完整路径去重（包含分类子目录），旧 episode/frame/task 编号、Parquet 和视频不变；无新增时不改动数据集。输入路径、repo-id、FPS、动作布局、图像存储、H50、质量阈值、采集轮次和 policy 均应保持兼容。不同 `ROLLOUT_ROOT` 不会自动合并。
+- **保留原始数据。** `meta/recap_export_index.json` 在成功创建或追加时保存各 episode 原始文件的路径与内容 SHA-256 指纹。续转仍要读取旧 episode 的原始文件来计算并校验指纹，但不会重编码旧媒体。建立指纹后，已导出的原始 episode 若被修改、移走或改名，转换会拒绝继续。
+- **旧版兼容有限。** 没有增量索引的既有输出只接受本转换器能识别的 `recap_r1pro_provenance_v4_active_control_concat` 格式，包括已识别的两种历史字段变体：仅支持 20D 内嵌图像的早期版本，以及尚未记录 VR 动作布局审计的版本。未知格式、非预期缺字段或校验不通过均拒绝续转。旧输出须先对照时序审计和 Parquet 数值；即使通过，也不能证明历史 AV1 对应的源图从未修改。
+- **训练前冻结。** `--round-id 1` 是采集端首轮的目录约定（`round_001`），不表示第几次训练。第一次训练可用首轮数据；计算 returns、训练 Value 或生成 advantages 前停止补录和追加。已存在 returns/advantages 等派生标签时，无新增可原样返回，有新增则拒绝追加；确需纳入新数据，用新的 output 和 repo-id 重新导出并计算标签，不删除或沿用旧标签。下一轮若用训练出的 CFGv1 采集，记录 `--round-id 2` 和新的 `--policy-id`，使用对应的新输入和输出目录。
+- **全部成功才发布。** 转换在输出同级的隐藏暂存目录内复制元数据、硬链接旧媒体及 Parquet，再写入新数据；成功后用 Linux `renameat2` 原子发布，不支持该操作的文件系统会报错。发布前失败保留旧成品，首次失败不会公开半成品。断电或进程被强制杀死可能留下隐藏暂存目录，不会自动猜测是否可清理。未知或不完整的旧输出会被拒绝，不要删除旧成品来尝试续转。
+- **转换时独占使用。** 先停止录制、训练和回放，再导出。输出同级的隐藏 `.<output>.export.lock` 只防同一输出的转换器相互并发，不锁其他读写方；文件在运行结束后留存是正常的，不要删除。
 
 ## 旧20D
 

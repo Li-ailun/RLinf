@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import sys
 from pathlib import Path
@@ -24,12 +25,25 @@ from typing import Any
 
 import cv2
 import numpy as np
+import pyarrow.parquet as pq
 from lerobot.datasets.lerobot_dataset import CODEBASE_VERSION, LeRobotDataset
+from lerobot.datasets.utils import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_FEATURES,
+    DEFAULT_PARQUET_PATH,
+    DEFAULT_VIDEO_PATH,
+)
 
 # Keep the existing `python myscripts/record_tools/finalize_lerobot_dataset.py` entry point.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from myscripts.record_tools.recap_export_transaction import (  # noqa: E402
+    export_lock,
+    fingerprint_tree,
+    resume_local_writer,
+    staged_export,
+)
 from rlinf.utils.r1pro_layout import (  # noqa: E402
     LAYOUT_16D,
     LAYOUT_20D,
@@ -57,7 +71,12 @@ LEGACY_TIMELINE_SCHEMA = "recap_r1pro_behavior_timeline_v1"
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Create a v2.1 export, or append only new episodes to a compatible existing export.",
+    )
     parser.add_argument("--repo-id", required=True)
     parser.add_argument("--fps", type=int, default=15)
     parser.add_argument(
@@ -142,12 +161,27 @@ def _validate_vector20(frame: dict, key: str, *, where: str) -> np.ndarray:
     return value
 
 
+def _local_reference(root: Path, relative: str) -> Path:
+    """Keep every source dependency within the tree covered by its fingerprint."""
+    path = Path(relative)
+    if (
+        path.is_absolute()
+        or ".." in path.parts
+        or not (root / path).resolve().is_relative_to(root.resolve())
+    ):
+        raise ValueError(
+            f"Source reference must be relative and cannot escape its root: {root}: {relative}"
+        )
+    return root / path
+
+
 def _validate_images(frame: dict, root: Path, *, where: str) -> None:
     if set(frame.get("images", {})) != set(CAMERA_FEATURES):
         raise ValueError(f"Camera set mismatch at {where}")
     for relative in frame["images"].values():
-        if not (root / relative).is_file():
-            raise FileNotFoundError(root / relative)
+        path = _local_reference(root, relative)
+        if not path.is_file():
+            raise FileNotFoundError(path)
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -263,7 +297,7 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
         relative_path = segment_meta.get("relative_path")
         if not relative_path:
             raise ValueError(f"Intervention segment missing relative_path: {episode_dir}")
-        segment_dir = episode_dir / str(relative_path)
+        segment_dir = _local_reference(episode_dir, str(relative_path))
         source_file = f"{Path(str(relative_path)).as_posix()}/frames.jsonl"
         frames = _load_jsonl(segment_dir / "frames.jsonl")
         expected_count = int(segment_meta.get("frame_count", -1))
@@ -936,6 +970,341 @@ def _write_temporal_frame_sidecar(
     stream.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _read_export_json(root: Path, name: str) -> dict:
+    try:
+        return json.loads((root / "meta" / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            f"Incomplete or unrecognized existing export: {root}/meta/{name}"
+        ) from error
+
+
+def _legacy_audit_fields(provenance: dict, *, indexed: bool) -> set[str]:
+    """Recognize only the two historical v4 writer variants present in Git."""
+    evolution = {
+        "exported_action_layout",
+        "exported_action_semantics",
+        "image_storage",
+        "raw_action_layout",
+        "source_intervention_action_layouts",
+        "source_policy_action_layouts",
+    }
+    missing = evolution - provenance.keys()
+    if not missing:
+        return set()
+    if not indexed and missing == {"source_intervention_action_layouts"}:
+        # 0fc8062c: intervention layout was not yet included in the time audit.
+        return {"intervention_action_layout", "intervention_torso_audit"}
+    if not indexed and missing == evolution:
+        # 228a9f67: this converter only wrote embedded images and right-first 20D.
+        provenance.update(image_storage="image", exported_action_layout=LAYOUT_20D)
+        return {
+            "policy_action_layout",
+            "policy_torso_commanded",
+            "intervention_action_layout",
+            "intervention_torso_audit",
+        }
+    raise ValueError("Unrecognized historical provenance fields; use a new export path")
+
+
+def _validate_episode_stats(stats: dict, features: dict, length: int) -> None:
+    """Do not silently aggregate missing features or a partial old episode."""
+    for key, feature in features.items():
+        values = stats.get(key, {})
+        if not {"min", "max", "mean", "std", "count"}.issubset(values):
+            raise ValueError(f"Existing episode stats missing fields: {key}")
+        # Images use sampled statistics; their count need not equal episode length.
+        if feature["dtype"] in {"image", "video"}:
+            continue
+        if values["count"] != [length]:
+            raise ValueError(f"Existing episode stats count mismatch: {key}")
+        for field in ("min", "max", "mean", "std"):
+            array = np.asarray(values[field])
+            if array.shape != tuple(feature["shape"]) or not np.all(np.isfinite(array)):
+                raise ValueError(
+                    f"Existing episode stats shape/nonfinite value: {key}.{field}"
+                )
+
+
+def _existing_export(
+    output: Path, input_root: Path, repo_id: str, options: dict
+) -> dict:
+    """Check metadata and old identities before permitting any append writes."""
+    if not output.is_dir() or any(path.is_symlink() for path in output.rglob("*")):
+        raise ValueError(
+            f"Existing output must be a complete local directory without symlinks: {output}"
+        )
+    info = _read_export_json(output, "info.json")
+    provenance = _read_export_json(output, "recap_provenance.json")
+    report = _read_export_json(output, "recap_temporal_stitch_report.json")
+    if (
+        info.get("codebase_version") != "v2.1"
+        or provenance.get("schema") != "recap_r1pro_provenance_v4_active_control_concat"
+    ):
+        raise ValueError(
+            "Existing export schema mismatch; expected this converter's LeRobot v2.1/v4 export"
+        )
+    if report.get("formal_conversion_passed") is not True:
+        raise ValueError(
+            "Existing export is incomplete: temporal validation did not pass"
+        )
+    if provenance.get("source_input") != str(input_root):
+        raise ValueError(
+            "Existing source_input mismatch; do not combine different raw roots implicitly"
+        )
+    legacy_audit_fields = _legacy_audit_fields(
+        provenance, indexed=(output / "meta/recap_export_index.json").exists()
+    )
+    layout = canonical_layout(options["action_layout"])
+    for key in (
+        "fps",
+        "image_storage",
+        "action_horizon",
+        "allow_dry_run",
+        "allow_temporal_gaps",
+        "temporal_max_jitter_ms",
+        "policy_publish_max_latency_ms",
+        "intervention_action_future_tolerance_ms",
+    ):
+        if provenance.get(key) != options[key]:
+            raise ValueError(f"Existing conversion setting mismatch: {key}")
+    if provenance.get("exported_action_layout") != layout:
+        raise ValueError("Existing action_layout mismatch")
+    if info.get("fps") != options["fps"] or info.get("robot_type") != (
+        "r1pro_16d" if layout == LAYOUT_16D else "r1pro"
+    ):
+        raise ValueError("Existing FPS/robot_type mismatch")
+    if info.get("data_path") != DEFAULT_PARQUET_PATH or info.get("video_path") != (
+        DEFAULT_VIDEO_PATH if options["image_storage"] == "video" else None
+    ):
+        raise ValueError(
+            "Existing data/video path must use standard relative v2.1 templates"
+        )
+    if info.get("chunks_size") != DEFAULT_CHUNK_SIZE:
+        raise ValueError("Existing chunks_size mismatch")
+    count, frame_count = int(info["total_episodes"]), int(info["total_frames"])
+    summaries = report.get("episodes", [])
+    if (
+        count <= 0
+        or len(summaries) != count
+        or provenance.get("episodes") != count
+        or provenance.get("frames") != frame_count
+    ):
+        raise ValueError("Existing episode/frame metadata count mismatch")
+    tables = {}
+    for name, key in (
+        ("episodes.jsonl", "episode_index"),
+        ("episodes_stats.jsonl", "episode_index"),
+        ("tasks.jsonl", "task_index"),
+    ):
+        rows = _load_jsonl(output / "meta" / name)
+        expected = info["total_tasks"] if key == "task_index" else count
+        if len(rows) != expected or [row.get(key) for row in rows] != list(
+            range(expected)
+        ):
+            raise ValueError(f"Existing metadata index mismatch: {name}")
+        tables[name] = rows
+    if len({row["task"] for row in tables["tasks.jsonl"]}) != info["total_tasks"]:
+        raise ValueError("Existing tasks metadata contains duplicate prompts")
+    image_shapes = {}
+    for camera, key in CAMERA_FEATURES.items():
+        feature = info["features"][key]
+        shape = feature["shape"]
+        if len(shape) != 3 or feature["dtype"] != options["image_storage"]:
+            raise ValueError(f"Existing camera schema mismatch: {key}")
+        if options["image_storage"] == "video":
+            if shape[0] != 3:
+                raise ValueError(f"Existing camera channels mismatch: {key}")
+            image_shapes[camera] = (*shape[1:], 3)
+        else:
+            if shape[-1] != 3:
+                raise ValueError(f"Existing camera channels mismatch: {key}")
+            image_shapes[camera] = tuple(shape)
+    expected_features = {
+        **build_features(image_shapes, layout, options["image_storage"]),
+        **DEFAULT_FEATURES,
+    }
+    for key, expected in expected_features.items():
+        actual = info["features"].get(key, {})
+        for field in ("dtype", "shape", "names"):
+            if json.dumps(actual.get(field)) != json.dumps(expected.get(field)):
+                raise ValueError(f"Existing feature schema mismatch: {key}.{field}")
+    index_path = output / "meta/recap_export_index.json"
+    index = _read_export_json(output, index_path.name) if index_path.exists() else None
+    if index is not None and (
+        index.get("schema") != "recap_r1pro_incremental_export_v1"
+        or index.get("repo_id") != repo_id
+        or index.get("source_input") != str(input_root)
+        or len(index.get("episodes", [])) != count
+    ):
+        raise ValueError("Incremental index schema/repo_id/source/count mismatch")
+    old_entries = []
+    expected_files = set()
+    offset = 0
+    for i, summary in enumerate(summaries):
+        path = Path(summary["episode_path"])
+        if (
+            summary.get("episode_index") != i
+            or not path.is_relative_to(input_root)
+            or path.resolve() != path
+        ):
+            raise ValueError("Existing raw episode identity mismatch")
+        length = int(summary["frames"])
+        if length <= 0 or tables["episodes.jsonl"][i]["length"] != length:
+            raise ValueError("Existing episode length mismatch")
+        _validate_episode_stats(
+            tables["episodes_stats.jsonl"][i].get("stats", {}),
+            expected_features,
+            length,
+        )
+        relative = info["data_path"].format(
+            episode_chunk=i // info["chunks_size"], episode_index=i
+        )
+        parquet = output / relative
+        if (
+            not parquet.resolve().is_relative_to(output)
+            or not parquet.is_file()
+            or pq.ParquetFile(parquet).metadata.num_rows != length
+        ):
+            raise ValueError(f"Existing parquet missing/length mismatch: {parquet}")
+        expected_files.add(parquet)
+        if options["image_storage"] == "video":
+            for camera in CAMERA_FEATURES.values():
+                relative_video = info["video_path"].format(
+                    episode_chunk=i // info["chunks_size"],
+                    episode_index=i,
+                    video_key=camera,
+                )
+                video = output / relative_video
+                if (
+                    not video.resolve().is_relative_to(output)
+                    or not video.is_file()
+                    or video.stat().st_size == 0
+                ):
+                    raise ValueError(f"Existing video missing: {video}")
+        entry = {
+            "episode_index": i,
+            "raw_episode_path": str(path),
+            "frames": length,
+            "global_offset": offset,
+        }
+        if index is not None:
+            saved = index["episodes"][i]
+            if any(
+                saved.get(key) != entry[key]
+                for key in ("episode_index", "raw_episode_path", "frames")
+            ):
+                raise ValueError("Incremental index episode identity mismatch")
+            entry.update(saved)
+        entry["parquet"] = parquet
+        old_entries.append(entry)
+        offset += length
+    if (
+        offset != frame_count
+        or len({entry["raw_episode_path"] for entry in old_entries}) != count
+    ):
+        raise ValueError("Existing frame count or raw path uniqueness mismatch")
+    if set((output / "data").rglob("*.parquet")) != expected_files:
+        raise ValueError("Existing output contains incomplete/unindexed parquet files")
+    expected_videos = count * 3 if options["image_storage"] == "video" else 0
+    if (
+        info.get("total_videos") != expected_videos
+        or len(list(output.rglob("*.mp4"))) != expected_videos
+    ):
+        raise ValueError("Existing video count mismatch")
+    # Immutable payloads are hard-linked into the transaction. Never allow a
+    # resumed image writer to overwrite a link left at a future episode index.
+    for directory in (output / "images").glob("*/episode_*"):
+        suffix = directory.name.removeprefix("episode_")
+        if not suffix.isdigit() or int(suffix) >= count:
+            raise ValueError(
+                f"Existing residual image path for an unindexed episode: {directory}"
+            )
+    return {
+        "info": info,
+        "provenance": provenance,
+        "report": report,
+        "entries": old_entries,
+        "tasks": tables["tasks.jsonl"],
+        "image_shapes": image_shapes,
+        "legacy_audit_fields": legacy_audit_fields,
+    }
+
+
+def _validate_known_episode(
+    entry: dict,
+    manifest: dict,
+    frames: list[dict],
+    sidecar_rows: list[dict],
+    old: dict,
+    layout: str,
+) -> None:
+    """One-time legacy migration validates numeric rows and time audit, not lossy AV1 pixels."""
+    episode_dir = Path(entry["raw_episode_path"])
+    if len(frames) != entry["frames"]:
+        raise ValueError(f"Known raw episode changed length: {episode_dir}")
+    fields = [
+        "observation.state",
+        "action",
+        "intervention_flag",
+        "action_source",
+        "source_segment_index",
+        "is_success",
+        "done",
+        "timestamp",
+        "index",
+        "frame_index",
+        "episode_index",
+        "task_index",
+    ]
+    table = pq.read_table(entry["parquet"], columns=fields)
+    expected = {
+        "observation.state": [
+            robot20_to_policy(frame["state20"], layout) for frame in frames
+        ],
+        "action": [
+            robot20_to_policy(frame["_behavior_action20"], layout) for frame in frames
+        ],
+        "intervention_flag": [frame["intervention_flag"] for frame in frames],
+        "action_source": [frame["_action_source"] for frame in frames],
+        "source_segment_index": [frame["_source_segment_index"] for frame in frames],
+        "is_success": [bool(manifest["is_success"])] * len(frames),
+        "done": [i == len(frames) - 1 for i in range(len(frames))],
+        "timestamp": np.arange(len(frames), dtype=np.float32) / old["info"]["fps"],
+        "index": np.arange(
+            entry["global_offset"], entry["global_offset"] + len(frames)
+        ),
+        "frame_index": np.arange(len(frames)),
+        "episode_index": [entry["episode_index"]] * len(frames),
+    }
+    task_map = {row["task"]: row["task_index"] for row in old["tasks"]}
+    if manifest["prompt"] not in task_map:
+        raise ValueError(f"Known raw episode prompt changed: {episode_dir}")
+    expected["task_index"] = [task_map[manifest["prompt"]]] * len(frames)
+    for key, values in expected.items():
+        actual = np.asarray(table[key].to_pylist())
+        if not np.array_equal(actual, np.asarray(values, dtype=actual.dtype)):
+            raise ValueError(f"Known raw episode changed: {episode_dir}, field={key}")
+    for i, (frame, recorded) in enumerate(zip(frames, sidecar_rows, strict=True)):
+        buffer = io.StringIO()
+        _write_temporal_frame_sidecar(
+            buffer,
+            episode_index=entry["episode_index"],
+            output_frame_index=i,
+            episode_dir=episode_dir,
+            manifest=manifest,
+            frame=frame,
+            source_policy_layout=_source_policy_layout(manifest, episode_dir),
+        )
+        expected_audit = json.loads(buffer.getvalue())
+        for key in old["legacy_audit_fields"]:
+            expected_audit.pop(key)
+        if expected_audit != recorded:
+            raise ValueError(
+                f"Known raw episode temporal audit changed: {episode_dir}, frame={i}"
+            )
+
+
 def convert_dataset(
     input_root: Path,
     output_root: Path,
@@ -952,11 +1321,239 @@ def convert_dataset(
     allow_temporal_gaps: bool = False,
     allow_dry_run: bool = False,
 ) -> tuple[int, int]:
+    """Create or append transactionally; a repeated unchanged input is a no-op."""
+    options = {
+        "fps": fps,
+        "action_layout": action_layout,
+        "image_storage": image_storage,
+        "action_horizon": action_horizon,
+        "image_writer_threads": image_writer_threads,
+        "temporal_max_jitter_ms": temporal_max_jitter_ms,
+        "policy_publish_max_latency_ms": policy_publish_max_latency_ms,
+        "intervention_action_future_tolerance_ms": intervention_action_future_tolerance_ms,
+        "allow_temporal_gaps": allow_temporal_gaps,
+        "allow_dry_run": allow_dry_run,
+    }
+    input_root = input_root.expanduser().resolve()
+    if output_root.expanduser().is_symlink():
+        raise ValueError("Output must not be a symlink")
+    output_root = output_root.expanduser().resolve()
+    if (
+        output_root == input_root
+        or output_root.is_relative_to(input_root)
+        or input_root.is_relative_to(output_root)
+    ):
+        raise ValueError("Source and output roots must not overlap")
+    load_kwargs = {
+        key: value
+        for key, value in options.items()
+        if key not in {"action_layout", "image_storage", "image_writer_threads"}
+    }
+    with export_lock(output_root):
+        episodes = discover_episodes(input_root)
+        old = (
+            _existing_export(output_root, input_root, repo_id, options)
+            if output_root.exists()
+            else None
+        )
+        print(
+            f"Checking {len(episodes)} accepted episode(s): fingerprinting source files; existing media will not be re-encoded",
+            flush=True,
+        )
+        fingerprints, ids, round_policies, manifests = {}, set(), set(), {}
+        for episode in episodes:
+            if episode.resolve() != episode or not episode.is_relative_to(input_root):
+                raise ValueError(
+                    f"Source episode alias/symlink is not supported: {episode}"
+                )
+            manifest = _read_manifest(episode)
+            manifests[str(episode)] = manifest
+            metadata = manifest.get("metadata", {})
+            round_id, policy_id = metadata.get("round_id"), metadata.get("policy_id")
+            if (
+                round_id is not None and (type(round_id) is not int or round_id <= 0)
+            ) or (
+                policy_id is not None
+                and (not isinstance(policy_id, str) or not policy_id)
+            ):
+                raise ValueError(f"Invalid round_id/policy_id: {episode}")
+            round_policies.add((round_id, policy_id))
+            identity = manifest.get("staging_episode_id")
+            if identity and identity in ids:
+                raise ValueError(f"Duplicate staging_episode_id: {identity}")
+            if identity:
+                ids.add(identity)
+            fingerprints[str(episode)] = {
+                "raw_episode_path": str(episode),
+                "staging_episode_id": identity,
+                "sha256": fingerprint_tree(episode),
+            }
+        if len(round_policies) != 1:
+            raise ValueError(
+                "Mixed or missing round_id/policy_id labels in one conversion"
+            )
+        if old is not None and round_policies != {
+            (old["provenance"].get("round_id"), old["provenance"].get("policy_id"))
+        }:
+            raise ValueError("Existing round_id/policy_id mismatch")
+        entries = []
+        if old is not None:
+            with (output_root / "meta/recap_temporal_stitch.jsonl").open(
+                encoding="utf-8"
+            ) as stream:
+                for entry in old["entries"]:
+                    path = entry["raw_episode_path"]
+                    if path not in fingerprints:
+                        raise ValueError(f"Known source episode missing/moved: {path}")
+                    rows = []
+                    for i in range(entry["frames"]):
+                        line = stream.readline()
+                        if not line:
+                            raise ValueError("Existing temporal sidecar is incomplete")
+                        row = json.loads(line)
+                        if (
+                            row.get("episode_index"),
+                            row.get("frame_index"),
+                            row.get("raw_episode_path"),
+                        ) != (entry["episode_index"], i, path):
+                            raise ValueError(
+                                "Existing temporal sidecar identity mismatch"
+                            )
+                        rows.append(row)
+                    current = fingerprints[path]
+                    if "sha256" in entry:
+                        if (
+                            entry["sha256"] != current["sha256"]
+                            or entry.get("staging_episode_id")
+                            != current["staging_episode_id"]
+                        ):
+                            raise ValueError(
+                                f"Known source episode fingerprint changed: {path}"
+                            )
+                    else:
+                        manifest, frames = load_episode(Path(path), **load_kwargs)
+                        if "policy_action_layout" in old["legacy_audit_fields"] and (
+                            _source_policy_layout(manifest, Path(path)) != LAYOUT_20D
+                            or _source_intervention_layout(manifest, Path(path))
+                            != LAYOUT_20D
+                        ):
+                            raise ValueError(
+                                "Historical image/20D export source layout mismatch"
+                            )
+                        _validate_known_episode(
+                            entry,
+                            manifest,
+                            frames,
+                            rows,
+                            old,
+                            canonical_layout(action_layout),
+                        )
+                    entries.append({
+                        **current,
+                        "episode_index": entry["episode_index"],
+                        "frames": entry["frames"],
+                    })
+                if stream.read().strip():
+                    raise ValueError(
+                        "Existing temporal sidecar has unexpected extra rows"
+                    )
+        known = {entry["raw_episode_path"] for entry in entries}
+        pending = [path for path in episodes if str(path) not in known]
+        if old is not None and not pending:
+            print(
+                f"No new episodes; unchanged episodes={len(entries)}, frames={old['info']['total_frames']}"
+            )
+            return len(entries), int(old["info"]["total_frames"])
+        if old is not None:
+            for key, source_layout in (
+                ("source_policy_action_layouts", _source_policy_layout),
+                ("source_intervention_action_layouts", _source_intervention_layout),
+            ):
+                actual_layouts = sorted({
+                    source_layout(
+                        manifests[entry["raw_episode_path"]],
+                        Path(entry["raw_episode_path"]),
+                    )
+                    for entry in entries
+                })
+                previous_layouts = old["provenance"].get(key)
+                if previous_layouts is not None and previous_layouts != actual_layouts:
+                    raise ValueError(
+                        f"Existing source layout provenance mismatch: {key}"
+                    )
+                old["provenance"][key] = actual_layouts
+            derived = list((output_root / "meta").glob("*.parquet"))
+            derived += list(output_root.glob("**/*mixture*config*.yaml"))
+            derived += list((output_root / "meta").glob("*advantage*.json"))
+            extra_features = (
+                set(old["info"]["features"])
+                - set(build_features(old["image_shapes"], action_layout, image_storage))
+                - {"timestamp", "frame_index", "episode_index", "index", "task_index"}
+            )
+            if derived or extra_features:
+                raise ValueError(
+                    "Cannot append to frozen export with derived returns/advantages/features; use a new output and recompute labels"
+                )
+        with staged_export(output_root) as working:
+            result = _write_dataset(
+                input_root,
+                working,
+                repo_id,
+                **options,
+                episode_dirs=pending,
+                previous=old,
+            )
+            summaries = _read_export_json(working, "recap_temporal_stitch_report.json")[
+                "episodes"
+            ]
+            for i, path in enumerate(pending, start=len(entries)):
+                current = fingerprints[str(path)]
+                if fingerprint_tree(path) != current["sha256"]:
+                    raise ValueError(
+                        f"Source episode changed during conversion: {path}"
+                    )
+                summary = summaries[i]
+                entries.append({
+                    **current,
+                    "episode_index": i,
+                    "frames": int(summary["frames"]),
+                })
+            index = {
+                "schema": "recap_r1pro_incremental_export_v1",
+                "repo_id": repo_id,
+                "source_input": str(input_root),
+                "episodes": entries,
+            }
+            (working / "meta/recap_export_index.json").write_text(
+                json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        print(
+            f"Export complete: appended={len(pending)}, skipped={len(known)}, total_episodes={result[0]}, total_frames={result[1]}"
+        )
+        return result
+
+
+def _write_dataset(
+    input_root: Path,
+    output_root: Path,
+    repo_id: str,
+    *,
+    fps: int = 15,
+    action_layout: str = "20d",
+    image_storage: str = "image",
+    action_horizon: int = 50,
+    image_writer_threads: int = 8,
+    temporal_max_jitter_ms: float = 35.0,
+    policy_publish_max_latency_ms: float = 80.0,
+    intervention_action_future_tolerance_ms: float = 25.0,
+    allow_temporal_gaps: bool = False,
+    allow_dry_run: bool = False,
+    episode_dirs: list[Path],
+    previous: dict | None = None,
+) -> tuple[int, int]:
     """Validate active 15 Hz segments, compress switch waits, and emit fixed-rate LeRobot."""
     input_root = input_root.expanduser().resolve()
     output_root = output_root.expanduser().resolve()
-    if output_root.exists():
-        raise FileExistsError(f"Output already exists; refusing to overwrite it: {output_root}")
     if fps <= 0:
         raise ValueError("fps must be positive")
     if action_horizon <= 0:
@@ -980,7 +1577,6 @@ def convert_dataset(
             raise RuntimeError("AV1 encoder libsvtav1 is unavailable in the current LeRobot/PyAV environment") from error
 
     layout = canonical_layout(action_layout)
-    episode_dirs = discover_episodes(input_root)
     source_layouts = []
     source_intervention_layouts = []
     for episode_dir in episode_dirs:
@@ -1005,31 +1601,48 @@ def convert_dataset(
     first_manifest, first_frames = load_episode(episode_dirs[0], **load_kwargs)
     del first_manifest
     image_shapes = infer_image_shapes(first_frames[0])
-    dataset = LeRobotDataset.create(
-        repo_id=repo_id,
-        root=output_root,
-        robot_type="r1pro_16d" if layout == LAYOUT_16D else "r1pro",
-        fps=fps,
-        features=build_features(image_shapes, layout, image_storage),
-        use_videos=image_storage == "video",
-        image_writer_threads=image_writer_threads,
-    )
+    if previous is not None and image_shapes != previous["image_shapes"]:
+        raise ValueError("New episode camera resolution mismatch with existing dataset")
+    if previous is not None:
+        dataset = resume_local_writer(output_root, repo_id, image_writer_threads)
+    else:
+        dataset = LeRobotDataset.create(
+            repo_id=repo_id,
+            root=output_root,
+            robot_type="r1pro_16d" if layout == LAYOUT_16D else "r1pro",
+            fps=fps,
+            features=build_features(image_shapes, layout, image_storage),
+            use_videos=image_storage == "video",
+            image_writer_threads=image_writer_threads,
+        )
 
     temporal_sidecar_path = output_root / "meta" / "recap_temporal_stitch.jsonl"
 
-    round_ids: set[int] = set()
-    policy_ids: set[str] = set()
-    total_frames = 0
-    correction_episodes = 0
-    intervention_frames_total = 0
-    policy_frames_total = 0
-    temporal_summaries: list[dict[str, Any]] = []
+    prior = previous["provenance"] if previous is not None else {}
+    old_count = int(prior.get("episodes", 0))
+    round_ids: set[int] = (
+        {prior["round_id"]} if prior.get("round_id") is not None else set()
+    )
+    policy_ids: set[str] = {prior["policy_id"]} if prior.get("policy_id") else set()
+    total_frames = int(prior.get("frames", 0))
+    correction_episodes = int(prior.get("correction_episodes", 0))
+    intervention_frames_total = int(prior.get("intervention_frames", 0))
+    policy_frames_total = int(prior.get("policy_frames", 0))
+    temporal_summaries: list[dict[str, Any]] = (
+        list(previous["report"]["episodes"]) if previous is not None else []
+    )
 
     with contextlib.ExitStack() as resources:
         resources.callback(dataset.stop_image_writer)
-        temporal_stream = resources.enter_context(open(temporal_sidecar_path, "w", encoding="utf-8"))
+        temporal_stream = resources.enter_context(
+            open(
+                temporal_sidecar_path,
+                "a" if previous is not None else "w",
+                encoding="utf-8",
+            )
+        )
         for episode_index, (episode_dir, source_layout) in enumerate(
-            zip(episode_dirs, source_layouts, strict=True)
+            zip(episode_dirs, source_layouts, strict=True), start=old_count
         ):
             manifest, frames = load_episode(episode_dir, **load_kwargs)
             if _source_policy_layout(manifest, episode_dir) != source_layout:
@@ -1092,6 +1705,8 @@ def convert_dataset(
                     source_policy_layout=source_layout,
                 )
             dataset.save_episode()
+            # Only new data is written; do not retain all encoded images in RAM.
+            dataset.hf_dataset = dataset.create_hf_dataset()
             if image_storage == "video":
                 # The upstream image writer can swallow a PNG write failure.
                 # Never accept a shorter video that shifts observation/action alignment.
@@ -1115,7 +1730,7 @@ def convert_dataset(
         "source_input": str(input_root),
         "round_id": next(iter(round_ids), None),
         "policy_id": next(iter(policy_ids), None),
-        "episodes": len(episode_dirs),
+        "episodes": old_count + len(episode_dirs),
         "correction_episodes": correction_episodes,
         "frames": total_frames,
         "policy_frames": policy_frames_total,
@@ -1143,8 +1758,13 @@ def convert_dataset(
             if layout == LAYOUT_16D
             else "absolute_robot_facing_target20"
         ),
-        "source_policy_action_layouts": sorted(set(source_layouts)),
-        "source_intervention_action_layouts": sorted(set(source_intervention_layouts)),
+        "source_policy_action_layouts": sorted(
+            set(source_layouts) | set(prior.get("source_policy_action_layouts", []))
+        ),
+        "source_intervention_action_layouts": sorted(
+            set(source_intervention_layouts)
+            | set(prior.get("source_intervention_action_layouts", []))
+        ),
         "action_source_semantics": {"0": "policy", "1": "intervention"},
         "source_segment_index_semantics": "increments_at_each_policy_intervention_boundary",
     }
@@ -1190,7 +1810,7 @@ def convert_dataset(
     }
     report_path = output_root / "meta" / "recap_temporal_stitch_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    return len(episode_dirs), total_frames
+    return old_count + len(episode_dirs), total_frames
 
 
 def main() -> None:

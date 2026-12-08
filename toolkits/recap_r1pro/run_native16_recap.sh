@@ -8,15 +8,25 @@ export PYTHONPATH="$REPO_ROOT:$REPO_ROOT/src:$REPO_ROOT/packages/openpi-client/s
 PYTHON="${RLINF_PYTHON:-$REPO_ROOT/.venv/bin/python}"
 
 if [[ $# -eq 0 || "$1" == --help || "$1" == -h ]]; then
-  echo "Usage: bash toolkits/recap_r1pro/run_native16_recap.sh {returns|value|advantages|cfg} [--smoke] [HYDRA_OVERRIDES...]"
+  echo "Usage: bash toolkits/recap_r1pro/run_native16_recap.sh {returns|value|advantages|cfg} [--smoke] [--list-datasets|--return-range] [HYDRA_OVERRIDES...]"
   echo "Set RLINF_NATIVE_DATASET_PATH. Value/advantages also require RLINF_RETURN_MIN/MAX; advantages requires RLINF_VALUE_CHECKPOINT."
+  echo "Default: all compatible rounds beside the anchor, frozen per RLINF_RECAP_TAG. Set RLINF_NATIVE_DATASET_ROOT for a dedicated training root."
+  echo "Set RLINF_DATASET_MODE=explicit to use only the supplied list/anchor; preview commands never train or write."
   exit 0
 fi
 
 stage="$1"
 shift
 smoke=false
-if [[ "${1:-}" == --smoke ]]; then smoke=true; shift; fi
+preview=()
+overrides=()
+for arg in "$@"; do
+  case "$arg" in
+    --smoke) smoke=true ;;
+    --list-datasets|--return-range) preview+=("$arg") ;;
+    *) overrides+=("$arg") ;;
+  esac
+done
 extra=()
 case "$stage" in
   returns)
@@ -40,6 +50,17 @@ case "$stage" in
   *) echo "Unknown stage: $stage" >&2; exit 2 ;;
 esac
 
+cd -- "$REPO_ROOT"
+# Command substitution preserves the preflight exit status. Process substitution
+# would hide a failure and could launch training on the unexpanded seed dataset.
+prepared_overrides="$("$PYTHON" "$REPO_ROOT/toolkits/recap_r1pro/prepare_native16_collection.py" \
+  --stage "$stage" --config-name "$config" "${preview[@]}" -- "${overrides[@]}")"
+if (( ${#preview[@]} )); then
+  printf '%s\n' "$prepared_overrides"
+  exit 0
+fi
+mapfile -t collection_overrides <<< "$prepared_overrides"
+
 if [[ "$stage" == value || "$stage" == cfg ]]; then
   # mktemp prevents two concurrent launches from mixing event/checkpoint files.
   log_root="${RLINF_LOG_ROOT:-$REPO_ROOT/logs/native16_recap}"
@@ -53,7 +74,6 @@ if [[ "$stage" == value || "$stage" == cfg ]]; then
   fi
 fi
 
-cd -- "$REPO_ROOT"
 exec "$PYTHON" -u "$REPO_ROOT/$entry" \
   --config-path "$REPO_ROOT/examples/offline_rl/config" --config-name "$config" \
-  "${extra[@]}" "$@"
+  "${extra[@]}" "${overrides[@]}" "${collection_overrides[@]}"

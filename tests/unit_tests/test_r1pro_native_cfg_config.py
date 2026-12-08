@@ -4,6 +4,7 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,39 @@ def test_native_cfg_recipe_and_value_scoring_contracts():
 
 
 @pytest.mark.usefixtures("recipe_env")
+def test_four_real_recipes_reuse_the_same_frozen_collection(tmp_path, monkeypatch):
+    from test_r1pro_training_collection import export_fixture
+
+    from rlinf.utils.r1pro_training_collection import prepare_collection
+
+    seed = export_fixture(tmp_path / "datasets", "r1")
+    second = export_fixture(seed.parent, "r2", 2)
+    monkeypatch.setenv("RLINF_NATIVE_DATASET_PATH", str(seed))
+    monkeypatch.setenv("RLINF_LOG_ROOT", str(tmp_path / "logs"))
+    for dataset in (seed, second):
+        (dataset / "meta/returns_round_test.parquet").write_bytes(b"sidecar")
+        (dataset / "meta/advantages_round_test.parquet").write_bytes(b"sidecar")
+    stages = {
+        "returns": "recap_returns_r1pro_native16",
+        "value": "recap_value_r1pro_native16",
+        "advantages": "recap_advantages_r1pro_native16",
+        "cfg": "cfg_rl_r1pro_native16",
+    }
+    first = None
+    with initialize_config_dir(
+        version_base="1.3", config_dir=str(ROOT / "examples/offline_rl/config")
+    ):
+        for stage, name in stages.items():
+            plan = prepare_collection(compose(config_name=name), stage, freeze=True)
+            if first is None:
+                first = plan
+                export_fixture(seed.parent, "r3", 3)
+            assert plan == first
+    assert len(first["records"]) == 2
+    assert len(list((tmp_path / "logs/collections").glob("*.json"))) == 1
+
+
+@pytest.mark.usefixtures("recipe_env")
 @pytest.mark.parametrize(
     "override",
     [
@@ -107,13 +141,31 @@ def test_native_cfg_rejects_silent_precision_or_backend_drift(override):
 def test_native_launcher_preserves_arguments_and_python_failure(
     tmp_path, stage, entry, config
 ):
+    from test_r1pro_training_collection import export_fixture
+
+    from rlinf.utils.r1pro_training_collection import require_prepared_collection
+
+    seed = export_fixture(tmp_path / "datasets", "r1")
+    second = export_fixture(seed.parent, "r2", 2)
+    for dataset in (seed, second):
+        (dataset / "meta/returns_round_test.parquet").write_bytes(b"sidecar")
+        (dataset / "meta/advantages_round_test.parquet").write_bytes(b"sidecar")
     fake = tmp_path / "fake python"
     fake.write_text(
-        "#!/usr/bin/env python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(7)\n"
+        f"#!{sys.executable}\nimport json,sys,runpy\n"
+        "if sys.argv[1].endswith('prepare_native16_collection.py'):\n"
+        "    sys.argv=sys.argv[1:]\n"
+        "    runpy.run_path(sys.argv[0],run_name='__main__')\n"
+        "else:\n"
+        "    print(json.dumps(sys.argv[1:]))\n"
+        "    sys.exit(7)\n"
     )
     fake.chmod(0o755)
     env = dict(
-        os.environ, RLINF_PYTHON=str(fake), RLINF_LOG_ROOT=str(tmp_path / "logs")
+        os.environ,
+        RLINF_PYTHON=str(fake),
+        RLINF_LOG_ROOT=str(tmp_path / "logs"),
+        RLINF_NATIVE_DATASET_PATH=str(seed),
     )
     result = subprocess.run(
         [
@@ -121,7 +173,7 @@ def test_native_launcher_preserves_arguments_and_python_failure(
             str(ROOT / "toolkits/recap_r1pro/run_native16_recap.sh"),
             stage,
             "--smoke",
-            "data.example='space value'",
+            "+data.example='space value'",
         ],
         env=env,
         text=True,
@@ -131,7 +183,17 @@ def test_native_launcher_preserves_arguments_and_python_failure(
     args = json.loads(result.stdout.strip().splitlines()[-1])
     assert any(arg.endswith(entry) for arg in args)
     assert args[args.index("--config-name") + 1] == config
-    assert "data.example='space value'" in args
+    assert "+data.example='space value'" in args
+    with initialize_config_dir(
+        version_base="1.3", config_dir=str(ROOT / "examples/offline_rl/config")
+    ):
+        prepared = compose(
+            config_name=config, overrides=args[args.index("--config-name") + 2 :]
+        )
+    require_prepared_collection(prepared, stage)
+    assert [
+        Path(entry.dataset_path).name for entry in prepared.data.train_data_paths
+    ] == ["r1", "r2"]
     if stage in ("value", "cfg"):
         assert "runner.max_steps=1" in args
         assert "actor.optim.total_training_steps=1" in args

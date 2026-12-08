@@ -1,5 +1,6 @@
 defaults:
   - recap_compute_returns
+  - r1pro_training_collection
   - _self_
 data:
   train_data_paths:

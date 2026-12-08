@@ -1,4 +1,5 @@
 defaults:
+  - r1pro_training_collection
   - model/recap_value_model@advantage.model
   - _self_
 advantage:

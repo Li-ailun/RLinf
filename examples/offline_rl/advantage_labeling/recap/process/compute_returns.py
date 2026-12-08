@@ -501,6 +501,9 @@ def compute_returns(cfg: DictConfig) -> None:
 
 @hydra.main(version_base=None, config_path=None, config_name="recap_compute_returns")
 def main(cfg: DictConfig) -> None:
+    from rlinf.utils.r1pro_training_collection import require_prepared_collection
+
+    require_prepared_collection(cfg, "returns")
     compute_returns(cfg)
 
 

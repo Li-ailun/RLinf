@@ -1,5 +1,6 @@
 # Bounded adaptation default, NOT a claim that 20 steps trains a useful policy.
 defaults:
+  - r1pro_training_collection
   - model/pi0_5_r1pro_native_cfg@actor.model
   - hybrid_engines/fsdp@actor.fsdp_config
   - _self_

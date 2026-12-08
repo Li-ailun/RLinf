@@ -29,22 +29,32 @@ bash toolkits/recap_r1pro/smoke_native16_cfg.sh
 export RLINF_NATIVE_DATASET_PATH=/absolute/path/to/fresh_native16_training_copy
 export RLINF_RECAP_TAG=round_001
 export RLINF_LOG_ROOT=/absolute/path/to/native16_runs
+# 只读预览，不启动模型/训练，不写入清单或数据：
+bash toolkits/recap_r1pro/run_native16_recap.sh returns --list-datasets
 bash toolkits/recap_r1pro/run_native16_recap.sh returns
 ```
 
-从**训练集**带标签的 returns 读取原始 return 最小值和最大值。示例针对单个训练集；多训练集用所有训练集的共同极值。两者必须有限且不同；验证集与后续打分共用相同的值，不从验证集另算。
+### 默认累积各轮数据（2026-12-08）
+
+`RLINF_NATIVE_DATASET_PATH` 现在是**任务锚点**，不再默认表示只训练这个目录。launcher 在它的父目录中浅层查找各轮完整 LeRobot v2.1 导出，也可用 `RLINF_NATIVE_DATASET_ROOT=/absolute/path/to/training_workset` 指定训练工作集根目录。不要指定整个工作区，也不要混放原件和它的工作副本。推荐把同一任务各轮的工作副本放在这个根目录的直接子目录中。
+
+- 默认 `RLINF_DATASET_MODE=all_rounds`。以 `meta/tasks.jsonl` 中的任务文本集合匹配，要求相同 native16 左侧优先布局、15 Hz、H50、有效正式导出来源；跨轮的 policy-id 可以不同。
+- 只选择已完成的正式导出。检查 episode/task/stats 元数据、Parquet 文件名及 footer 行数、三路视频文件和时间审计文件；不解码视频。隐藏临时目录、未完成导出、20D、其他任务、dry-run 和允许时间缺口的数据不纳入；不扫描原始 staging、不递归搜工作区。启动时打印每个选中/排除的路径及理由。v2.1 的 `episodes_stats.jsonl` 是必要项，returns 之前可以没有聚合的 `stats.json`。
+- 同一源数据的多个导出副本、重叠的 staging episode ID / raw episode path 会报错，不自动重复训练；无增量 index 的早期 v4 导出使用 temporal report 的原始回合路径识别。自动发现的符号链接别名只计一次，显式列表重复路径则报错；自动发现不跟随指向训练根目录外部的链接，也拒绝内部元数据/载荷链接到导出目录外。保留每个数据集自己的 episode/frame 索引，不物理合并。
+- 明确设置的 `data.eval_data_paths` 以及这些验证集的同源副本/重叠回合不加入训练。四阶段必须使用相同的排除声明。默认空验证列表**不会自动生成独立验证集**；不要把未声明的验证集混在训练根目录中。现有 returns 脚本只处理训练列表，验证集仍须单独准备其 returns。
+- 首个实际阶段在 `$RLINF_LOG_ROOT/collections/`（默认 `logs/native16_recap/collections/`）保存版本化冻结清单；可用 `RLINF_DATASET_MANIFEST=/absolute/path/to/collection.json` 指定。后续四阶段复用同一份清单。已冻结后新出现的轮次不自动加入；追加下一轮时换新的 `RLINF_RECAP_TAG`，并使用新的自定义 manifest 路径（如有）。历史清单不覆盖。
+- 清单冻结源元数据、episode 身份及 Parquet/视频/时间审计文件的清单、大小和 mtime；这是防意外变更检查，不是对全部视频/Parquet 内容的密码学证明。数据变化、权重或排除规则变化时应新建集合，不伪装成旧 run 的恢复。returns 正常更新的派生 info/features 和聚合 stats 不算原始数据变化。
+- Value、Advantage 启动前要求清单内每个数据集都有指定版本 returns；CFG 要求每个数据集都有该轮 advantage。缺一个就停止，不退化成部分训练。第二轮需用新 Value 给 **R1+R2 都重新计算 advantage**，不能混入 R1 的旧优势版本。
+- 每集默认 `weight=1.0`；现有 mixture 的采样概率仍按 `weight × 帧数`，不是每轮强制等概率。本次不改采样算法、模型初始化、学习率、训练步数、RTC 或 20D 入口。
+
+仅训练锚点时，在一个**新的集合版本**中设 `RLINF_DATASET_MODE=explicit`。手动传 `data.train_data_paths=[{dataset_path:...,type:rollout,weight:...},...]`（包括单项列表）也视为明确选择，不向列表暗加其他数据。保持四阶段的手动列表一致。自动集合配方请通过 launcher 使用；直接调用 Python 训练入口而没有经过清单解析会报错，不会悄悄只训锚点。
+
+例如 R2：同任务工作副本 `round_001/`、`round_002/` 放在同一训练根目录，设置 `RLINF_RECAP_TAG=round_002`，先预览，再依次执行 returns、value、advantages、cfg。R3 再换新 tag，清单将包含 R1+R2+R3。**用于采集的上一轮策略、训练初始化权重、训练数据集合是三个独立选择**；本改动不替你更换 `RLINF_NATIVE_MODEL_PATH` 或 norm stats。
+
+从**全部选中训练集、同版本 returns sidecar**读取共同最小值和最大值。两者必须有限且不同；Value 与后续打分共用，不从验证集另算。以下命令只读数据，不训练也不写清单：
 
 ```bash
-.venv/bin/python - <<'PY'
-import os
-from pathlib import Path
-import pandas as pd
-tag = os.environ.get("RLINF_RETURNS_TAG", os.environ["RLINF_RECAP_TAG"])
-p = Path(os.environ["RLINF_NATIVE_DATASET_PATH"]) / "meta" / f"returns_{tag}.parquet"
-r = pd.read_parquet(p, columns=["return"])["return"]
-print("export RLINF_RETURN_MIN=", r.min(), sep="")
-print("export RLINF_RETURN_MAX=", r.max(), sep="")
-PY
+bash toolkits/recap_r1pro/run_native16_recap.sh returns --return-range
 # 在当前 shell 执行上面输出的两个 export，再运行：
 bash toolkits/recap_r1pro/run_native16_recap.sh value
 # 用刚才真实创建的 value.XXXXXX 目录名替换下面的占位符。
@@ -81,11 +91,19 @@ bash myscripts/inference_tools/run_r1pro_native16_cfg_server.sh \
 
 ## 下一轮初始化与同一 run 恢复
 
-- **新轮次**：保留上一轮完整 actor，设置 `RLINF_NATIVE_MODEL_PATH=/absolute/path/to/previous/actor` 和 `RLINF_NATIVE_NORM_STATS=$RLINF_NATIVE_MODEL_PATH/assets/lixiang/stack_plates_and_cups_16d/norm_stats.json`；指向新的训练工作集与标签，重走相应 Value/优势流程，启动 `cfg`。这是从已有策略权重开始的新优化器/调度器，不传 `resume_dir`。
+- **新轮次**：默认使用累计的兼容 rollout；换新的集合/优势 tag，用新 Value 对累计数据重新标优势。若选择从上一轮策略初始化，保留上一轮完整 actor，设置 `RLINF_NATIVE_MODEL_PATH=/absolute/path/to/previous/actor` 和匹配的 `RLINF_NATIVE_NORM_STATS`，启动新优化器/调度器，不传 `resume_dir`。这是一种工程初始化选择，并非要求每轮必须接着上一轮权重训练；本次没有改原有模型路径默认值。
 - **同一 run 中断恢复**：保留原 actor 中的 DCP 训练状态、native CFG manifest、stats 和每个 rank 的 cursor。用与原 run 一致的模型、资产、数据及侧文件、标签、batch/world size 和优化配方，给同一 CFG 配方追加 `+runner.resume_dir=/absolute/path/to/checkpoints/global_step_N`（目录层级在 actor 上一级）。数据或 stats 已改变时新开轮次，不应伪装成断点续训。launcher 的新日志目录不会覆盖旧日志。
 - 恢复前还会比较保存时已解析的 `actor.optim`（含学习率、调度器和总训练步数）。若要更改配方，从上一轮 actor 初始化新 run，不沿用旧优化器状态。
 
-## 当前验收记录（2026-12-04）
+## 累积训练配置验收（2026-12-08）
+
+- 采用测试先行与一次独立只读审查，补齐不完整导出、旧版回合身份、符号链接越界、相对路径、显式重复列表、清单并发和验证集隔离检查；相关配置/集合测试 **61 passed**，全部 R1 Pro 回归 **388 passed**。
+- 真实螺丝刀数据只读预览通过：当前 Round 1 共 **32 episodes / 12,109 frames**；未冻结正式清单、未写真实数据、未启动训练。
+- Ruff lint/format、`bash -n`、`git diff --check` 通过。全仓 pytest 在 `toolkits/realworld_check/test_dosw1_controller.py` 收集阶段因 `gymnasium.envs` 导入错误停止，不宣称全库通过。任务测试仅临时禁用外部 pytest 插件自动加载，绕开原有 ROS 插件缺少 `lark` 的问题，没有安装/修改依赖。
+- 已知 CLI 限制：读取共同 return 范围请使用文档中的 `returns --return-range`，不要用其他 stage 搭配该选项。
+- 保留未提交代码；未修改 OpenPI、实机控制、训练权重初始化/步数或旧 20D 入口。完整 GPU/FSDP 训练、收敛、实机效果和视频解码完整性不属于本次验收。
+
+## 历史验收记录（2026-12-04）
 
 - R1 Pro / LeRobot 相关回归：236 passed、1 skipped。跳过的是原有 Value embedding 测试把类名当模块名交给 `importorskip`；实际 `from transformers import Gemma3ForCausalLM` 可导入，本次未修改该测试。
 - 全库单元测试收集：740 项，成功；不是执行了全部 GPU/分布式测试。21 个改动 Python 文件通过 Ruff lint/format，三个新脚本通过 `bash -n`，`git diff --check` 通过。

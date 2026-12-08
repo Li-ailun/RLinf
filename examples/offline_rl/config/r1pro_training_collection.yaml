@@ -1,0 +1,12 @@
+# Native16 launcher resolves this declaration into a frozen explicit list.
+# Direct Python entrypoints refuse an unresolved collection recipe.
+r1pro_collection:
+  mode: ${oc.env:RLINF_DATASET_MODE,all_rounds}
+  root: ${oc.env:RLINF_NATIVE_DATASET_ROOT,null}
+  manifest: ${oc.env:RLINF_DATASET_MANIFEST,null}
+  cache_dir: ${oc.env:RLINF_LOG_ROOT,${oc.env:REPO_PATH}/logs/native16_recap}/collections
+  tag: ${oc.env:RLINF_RECAP_TAG,round_001}
+  returns_tag: ${oc.env:RLINF_RETURNS_TAG,${oc.env:RLINF_RECAP_TAG,round_001}}
+  resolved: false
+data:
+  eval_data_paths: []

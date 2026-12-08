@@ -29,6 +29,7 @@ from rlinf.config import validate_cfg
 from rlinf.runners.sft_runner import SFTRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.utils.r1pro_training_collection import require_prepared_collection
 from rlinf.workers.sft.fsdp_value_sft_worker import (
     FSDPValueSftWorker,
 )
@@ -38,6 +39,7 @@ mp.set_start_method("spawn", force=True)
 
 @hydra.main(version_base="1.1", config_path=None, config_name="recap_value_model_sft")
 def main(cfg) -> None:
+    require_prepared_collection(cfg, "value")
     cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 

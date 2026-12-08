@@ -100,7 +100,7 @@ def test_screwdriver_collector_reuses_native_controls_and_separates_data(
     }.items():
         assert _last_value(argv, flag) == value
     assert "--enable-client-smoothing" in argv
-    assert "--enable-gripper-stabilizer" in argv
+    assert "--enable-gripper-stabilizer" not in argv
     assert argv.count("--execute") == int(execute)
     assert result["prompt"] == "hang screwdriver on tool rack"
     assert result["root"] == str(
@@ -189,7 +189,7 @@ def test_native_collector_explicit_formal_defaults_and_no_implicit_execute(tmp_p
         assert argv[argv.index(flag) + 1] == value
     assert "--execute" not in argv
     assert "--enable-client-smoothing" in argv
-    assert "--enable-gripper-stabilizer" in argv
+    assert "--enable-gripper-stabilizer" not in argv
     assert result["prompt"] == "stack the plates and cups"
     assert result["root"].endswith("/datasets/r1pro_recap_native16")
 
@@ -205,6 +205,38 @@ def test_execute_is_only_forwarded_if_explicit(tmp_path):
         "--execute",
     )
     assert result["args"].count("--execute") == 1
+
+
+@pytest.mark.parametrize("screwdriver", [False, True])
+@pytest.mark.parametrize(
+    "switches",
+    [
+        ["--enable-gripper-stabilizer"],
+        ["--disable-gripper-stabilizer"],
+        ["--enable-gripper-stabilizer", "--disable-gripper-stabilizer"],
+    ],
+)
+def test_native_launchers_only_forward_explicit_gripper_switches(
+    tmp_path, screwdriver, switches
+):
+    result = _run(
+        tmp_path,
+        "record_tools",
+        (
+            "run_r1pro_screwdriver_rollout.sh"
+            if screwdriver
+            else "run_r1pro_native16_rollout.sh"
+        ),
+        "run_r1pro_recap_rollout.sh",
+        *switches,
+        via=("run_r1pro_native16_rollout.sh",) if screwdriver else (),
+    )
+    forwarded = [
+        arg
+        for arg in result["args"]
+        if arg in {"--enable-gripper-stabilizer", "--disable-gripper-stabilizer"}
+    ]
+    assert forwarded == switches
 
 
 def test_native_sft_config_only_changes_task_not_precision_or_layout():

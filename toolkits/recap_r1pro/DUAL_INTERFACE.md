@@ -1,5 +1,7 @@
 # R1 Pro native16 / legacy20 deployment
 
+2026-12-08：2500（20D）、7000 和 b394（16D）的正式入口都默认关闭策略夹爪门控，启动日志显示 `[gripper-stabilizer] DISABLED`。16D 启动器仍保留 debounce7/lock7、阈值20/60，显式 `--enable-gripper-stabilizer` 后才生效；`--disable-gripper-stabilizer` 可覆盖更早的开启开关。RTC、调度、EMA、安全限幅和 VR 控制门禁不变。用法及其他选项见[推理端显式指令](../../readme/推理端显式指令的功能/README.md)。
+
 2026-12-07 VR采集修复见[VR_LAYOUT.md](VR_LAYOUT.md)：16D不再要求腰部目标，20D保留腰部目标；修正目标话题QoS，增加拒绝原因日志与导出审计校验。原始raw20仍保留腰部反馈审计。
 
 2026-12-04：本次适配在当前RLinf工作区，未提交。不改OpenPI工程、环境、原JAX模型、转换权重或GELU；用户维护的readme文件未改。
@@ -11,7 +13,7 @@
 | 新16D | `openpi_rlinf` FP32，普通π0.5 + RTC | 左臂7、左夹爪、右臂7、右夹爪 | H50 × 32 |
 | 旧20D | 原 `openpi_cfg` / `cfg20` 路径 | 右臂7、右夹爪、左臂7、左夹爪、腰4 | H50 × 32 |
 
-保留异步请求、实际队列延迟裁剪、交叉淡化、EMA、夹爪防抖、VR接管/回交、键盘S/F分类、A/D去留和复位后READY。native16不创建、不调用腰部publisher，包括hold/异常停止；也没有腰部锚点、回交腰部过渡或腰部复位。
+保留异步请求、实际队列延迟裁剪、交叉淡化、EMA、可选夹爪防抖、VR接管/回交、键盘S/F分类、A/D去留和复位后READY。native16不创建、不调用腰部publisher，包括hold/异常停止；也没有腰部锚点、回交腰部过渡或腰部复位。
 
 内部raw staging仍为robot20。native16的POLICY腰部槽仅保存反馈审计值，manifest标明`policy_torso_commanded=false`和`policy_torso_audit=feedback_only`。当前仍要求完整且有限的双臂、夹爪、腰部反馈以保持raw20审计有效；这不等于新鲜度或到位检查。VR控制路径没有新增腰部命令。
 
@@ -82,7 +84,7 @@ native16回合禁止导出20D：未发布的腰部反馈不能伪造为训练动
 
 ## 旧20D
 
-旧命令、模型和默认值不变：
+旧20D的服务端命令、模型和默认值不变：
 
 ```bash
 bash myscripts/inference_tools/run_r1pro_policy_server.sh \
@@ -91,7 +93,7 @@ bash myscripts/inference_tools/run_r1pro_policy_server.sh \
   --guidance-scale 1.0 --port 8000
 ```
 
-采集继续使用`myscripts/record_tools/run_r1pro_recap_rollout.sh`；默认`--policy-layout 20d`。原正式平滑参数仍按你维护的`readme/steps_simple.md`显式传入。finalizer默认`--action-layout 20d`。
+采集继续使用`myscripts/record_tools/run_r1pro_recap_rollout.sh`；默认`--policy-layout 20d`。正式平滑参数仍按`readme/steps_simple.md`显式传入，当前命令不再启用夹爪门控。finalizer默认`--action-layout 20d`。
 
 ## 数据进入训练
 

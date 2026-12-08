@@ -54,6 +54,7 @@ class _Publisher:
 class _FakeNode:
     def __init__(self, name):
         self.publishers = {}
+        self.info_messages = []
 
     def create_subscription(self, *args):
         return None
@@ -71,7 +72,7 @@ class _FakeNode:
 
     def get_logger(self):
         return SimpleNamespace(
-            info=lambda message: None,
+            info=self.info_messages.append,
             warn=lambda message: None,
             warning=lambda message: None,
             error=lambda message: None,
@@ -188,6 +189,126 @@ def test_cli_prompt_default_matches_policy_layout(
     args, remaining = client_module.parse_args()
     assert remaining == []
     assert args.prompt == expected
+
+
+@pytest.mark.parametrize("layout", ["16d", "20d"])
+@pytest.mark.parametrize(
+    "switches",
+    [
+        [],
+        ["--disable-gripper-stabilizer"],
+        ["--enable-gripper-stabilizer", "--disable-gripper-stabilizer"],
+    ],
+)
+def test_gripper_gate_off_publishes_opposite_and_midband_targets_immediately(
+    monkeypatch, client_module, layout, switches
+):
+    transport = _Transport(
+        _NATIVE_META if layout == "16d" else _LEGACY_META, actions=_ROBOT_STATE
+    )
+    client = _connect(
+        monkeypatch,
+        client_module,
+        transport,
+        "--execute",
+        "--gripper-debounce-steps",
+        "7",
+        "--gripper-reversal-lock-steps",
+        "7",
+        *switches,
+        layout=layout,
+    )
+    _set_observation(client)
+    obs = client._build_obs()
+    for step, (right, left) in enumerate(((80, 0), (0, 80), (40, 40))):
+        action = _ROBOT_STATE.copy()
+        action[[7, 15]] = [right, left]
+        client._publish_one_action(action, obs, 1.0 + step / 15)
+
+    assert _published(client, client.args.topic_target_gripper_right) == [
+        (80,),
+        (0,),
+        (40,),
+    ]
+    assert _published(client, client.args.topic_target_gripper_left) == [
+        (0,),
+        (80,),
+        (40,),
+    ]
+    assert not client.gripper_stabilizer_enabled
+    assert any("[gripper-stabilizer] DISABLED" in msg for msg in client.info_messages)
+
+
+@pytest.mark.parametrize("layout", ["16d", "20d"])
+@pytest.mark.parametrize(
+    "switches",
+    [
+        ["--enable-gripper-stabilizer"],
+        ["--disable-gripper-stabilizer", "--enable-gripper-stabilizer"],
+    ],
+)
+def test_explicit_gripper_gate_confirms_seven_frames_then_locks_reversal(
+    monkeypatch, client_module, layout, switches
+):
+    transport = _Transport(
+        _NATIVE_META if layout == "16d" else _LEGACY_META, actions=_ROBOT_STATE
+    )
+    client = _connect(
+        monkeypatch,
+        client_module,
+        transport,
+        "--execute",
+        "--gripper-debounce-steps",
+        "7",
+        "--gripper-reversal-lock-steps",
+        "7",
+        *switches,
+        layout=layout,
+    )
+    _set_observation(client)
+    obs = client._build_obs()
+    action = _ROBOT_STATE.copy()
+    action[[7, 15]] = [80, 0]
+    for step in range(7):
+        client._publish_one_action(action, obs, 1.0 + step / 15)
+    action[[7, 15]] = [0, 80]
+    for step in range(7, 21):
+        client._publish_one_action(action, obs, 1.0 + step / 15)
+
+    assert _published(client, client.args.topic_target_gripper_right) == (
+        [(20,)] * 6 + [(80,)] * 14 + [(0,)]
+    )
+    assert _published(client, client.args.topic_target_gripper_left) == (
+        [(80,)] * 6 + [(0,)] * 14 + [(80,)]
+    )
+    assert client.gripper_stabilizer_enabled
+    assert any("[gripper-stabilizer] ENABLED" in msg for msg in client.info_messages)
+
+
+@pytest.mark.parametrize(
+    ("flags", "abs_clip", "step_limit"),
+    [
+        ([], True, False),
+        (["--disable-abs-clip"], False, False),
+        (["--enable-step-limit"], True, True),
+    ],
+)
+def test_disabled_gate_reports_actual_safety_settings(
+    monkeypatch, client_module, flags, abs_clip, step_limit
+):
+    client = _connect(
+        monkeypatch,
+        client_module,
+        _Transport(_NATIVE_META),
+        "--disable-gripper-stabilizer",
+        *flags,
+        layout="16d",
+    )
+    message = next(
+        msg for msg in client.info_messages if "[gripper-stabilizer] DISABLED" in msg
+    )
+    assert f"configured_abs_clip={abs_clip}" in message
+    assert f"configured_step_limit={step_limit}" in message
 
 
 def test_sync_16d_sends_left_first_wire_state_and_publishes_arms_only(

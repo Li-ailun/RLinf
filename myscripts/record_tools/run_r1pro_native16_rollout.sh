@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Same collector/VR state machine, native16 wire layout and isolated raw root.
 # --execute is deliberately NOT supplied here. Even dry-run loads ROS services.
+# Gripper gating is opt-in; the tuning below applies only when explicitly enabled.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PROMPT="${PROMPT:-stack the plates and cups}"
@@ -16,7 +17,6 @@ exec bash "${REPO_ROOT}/myscripts/record_tools/run_r1pro_recap_rollout.sh" \
   --enable-client-smoothing \
   --smooth-transition-steps 4 \
   --publish-smooth-alpha 0.36 \
-  --enable-gripper-stabilizer \
   --gripper-debounce-steps 7 \
   --gripper-reversal-lock-steps 7 \
   --gripper-low-threshold 20 \

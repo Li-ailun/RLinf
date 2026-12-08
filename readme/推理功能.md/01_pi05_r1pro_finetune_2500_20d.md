@@ -39,13 +39,12 @@ bash myscripts/record_tools/run_r1pro_recap_rollout.sh \
   --rate-hz 15 --requery-steps 20 --async-prefetch-steps 16 \
   --rtc-execution-horizon 10 \
   --enable-client-smoothing --smooth-transition-steps 4 \
-  --publish-smooth-alpha 0.36 \
-  --enable-gripper-stabilizer --gripper-debounce-steps 7 \
-  --gripper-reversal-lock-steps 7 \
-  --gripper-low-threshold 20 --gripper-high-threshold 60
+  --publish-smooth-alpha 0.36
 ```
 
 `--round-id 1` 是示例，按实际轮次修改。异步控制为 15 Hz，目标执行 20 步、第 16 步预取，RTC 重叠窗口 10 步。开局首请求为普通推理，后续符合条件时启用 RTC；沿用现有 VR 接管/回交流程，接管期间暂停策略输出，回交后首次预取跳过 RTC。
+
+2026-12-08 起夹爪门控默认关闭，启动日志应显示 `[gripper-stabilizer] DISABLED`，原有 RTC、平滑和安全限幅不变。需要恢复旧防抖/反转锁参数时，按[显式指令说明](../推理端显式指令的功能/01_夹爪门控.md)追加完整 7/7、20/60 配置。
 
 ## 按键和数据
 

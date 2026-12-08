@@ -13,7 +13,7 @@ bash myscripts/inference_tools/run_r1pro_policy_server.sh \
 ####
 ② 终端2：正式实机推理 + RECAP 录制
 
-当前正式控制基准必须显式给出所有关键参数：
+当前正式控制基准如下。夹爪门控默认关闭；如需开启或恢复旧参数，见[夹爪显式指令](推理端显式指令的功能/01_夹爪门控.md)。
 
 cd /home/lixiang/PROJECT/RLinf
 source .venv/bin/activate
@@ -30,12 +30,7 @@ bash myscripts/record_tools/run_r1pro_recap_rollout.sh \
   --rtc-execution-horizon 10 \
   --enable-client-smoothing \
   --smooth-transition-steps 4 \
-  --publish-smooth-alpha 0.36 \
-  --enable-gripper-stabilizer \
-  --gripper-debounce-steps 7 \
-  --gripper-reversal-lock-steps 7 \
-  --gripper-low-threshold 20 \
-  --gripper-high-threshold 60
+  --publish-smooth-alpha 0.36
 
 
 

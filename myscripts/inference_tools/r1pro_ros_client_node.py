@@ -238,7 +238,7 @@ class R1ProRosOpenPIClient(Node):
 
         # GRIPPER-DEBOUNCE7 ---------------------------------------------------
         # Gripper stabilization is deliberately independent from arm/torso
-        # SmoothStep + EMA.  Default OFF preserves the sealed formal baseline.
+        # SmoothStep + EMA. All current task profiles leave it OFF unless requested.
         self.gripper_stabilizer_enabled = bool(args.enable_gripper_stabilizer)
         self.gripper_debounce_steps = max(1, int(args.gripper_debounce_steps))
         self.gripper_reversal_lock_steps = max(
@@ -311,6 +311,13 @@ class R1ProRosOpenPIClient(Node):
                 f"low_threshold={self.gripper_low_threshold:.3f}, "
                 f"high_threshold={self.gripper_high_threshold:.3f}, "
                 "dims=right_gripper(7)+left_gripper(15)"
+            )
+        else:
+            self.get_logger().info(
+                "[gripper-stabilizer] DISABLED: policy gripper targets bypass "
+                "hysteresis/debounce/reversal lock; safety settings unchanged: "
+                f"configured_abs_clip={self.safety.enable_abs_clip}, "
+                f"configured_step_limit={self.safety.enable_step_limit}"
             )
 
         self.timer = self.create_timer(1.0 / float(args.rate_hz), self._control_timer)
@@ -1617,12 +1624,19 @@ def parse_args():
     parser.add_argument("--disable-publish-smoothing", action="store_true", help="Disable final EMA low-pass smoothing against the last published action.")
     parser.add_argument("--publish-smooth-alpha", type=float, default=0.35, help="EMA low-pass factor for final joint publish smoothing. 1.0 means no smoothing; lower is smoother but slower.")
 
-    # GRIPPER-DEBOUNCE7: default OFF so the sealed formal baseline is unchanged.
+    # Gripper gating is opt-in. Explicit switches follow normal last-value precedence.
     parser.add_argument(
         "--enable-gripper-stabilizer",
         action="store_true",
-        help="Enable stateful gripper-only hysteresis/debounce/latch.",
+        help="Enable stateful gripper-only hysteresis/debounce/latch (default OFF). Last enable/disable switch wins.",
     )
+    parser.add_argument(
+        "--disable-gripper-stabilizer",
+        dest="enable_gripper_stabilizer",
+        action="store_false",
+        help="Bypass gripper hysteresis/debounce/reversal lock without changing configured safety limits. Last enable/disable switch wins.",
+    )
+    parser.set_defaults(enable_gripper_stabilizer=False)
     parser.add_argument(
         "--gripper-debounce-steps",
         type=int,

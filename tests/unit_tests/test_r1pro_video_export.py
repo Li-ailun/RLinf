@@ -46,8 +46,10 @@ def staged(tmp_path, monkeypatch):
             for camera_index, camera in enumerate(finalizer.CAMERA_FEATURES):
                 value = 40 + camera_index * 60 + index * 15
                 # cv2 writes BGR; distinct channels catch accidental BGR training images.
+                source_height = 36 if camera == "cam_high" else 48
                 pixels = np.broadcast_to(
-                    np.array([value + 20, value, value - 20], np.uint8), (64, 96, 3)
+                    np.array([value + 20, value, value - 20], np.uint8),
+                    (source_height, 64, 3),
                 ).copy()
                 assert cv2.imwrite(
                     str(frame["_frame_root"] / frame["images"][camera]), pixels
@@ -74,10 +76,11 @@ def test_video_export_preserves_numeric_labels_audit_and_source(
     info = json.loads((video_dir / "meta/info.json").read_text())
     assert info["codebase_version"] == "v2.1"
     assert info["total_videos"] == 6 and info["total_frames"] == 4 and info["fps"] == 15
-    for camera in finalizer.CAMERA_FEATURES.values():
+    for camera_name, camera in finalizer.CAMERA_FEATURES.items():
         feature = info["features"][camera]
+        height = 360 if camera_name == "cam_high" else 480
         assert feature["dtype"] == "video"
-        assert feature["shape"] == [3, 64, 96]
+        assert feature["shape"] == [3, height, 640]
         assert feature["names"] == ["channels", "height", "width"]
         assert feature["info"]["video.codec"] == "av1"
         assert feature["info"]["video.pix_fmt"] == "yuv420p"
@@ -111,12 +114,15 @@ def test_video_export_preserves_numeric_labels_audit_and_source(
     reader = LeRobotDataset("test/video", root=video_dir, download_videos=False)
     for i in range(4):
         row = reader[i]
-        for camera_index, camera in enumerate(finalizer.CAMERA_FEATURES.values()):
-            assert row[camera].shape == (3, 64, 96)
+        for camera_index, (camera_name, camera) in enumerate(
+            finalizer.CAMERA_FEATURES.items()
+        ):
+            shape = (3, 360 if camera_name == "cam_high" else 480, 640)
+            assert row[camera].shape == shape
             expected = 40 + camera_index * 60 + (i % 3) * 15
             expected_rgb = np.broadcast_to(
                 np.array([expected - 20, expected, expected + 20])[:, None, None],
-                (3, 64, 96),
+                shape,
             )
             np.testing.assert_allclose(row[camera].numpy() * 255, expected_rgb, atol=3)
         assert row["is_success"].item() is (i < 3)
@@ -216,7 +222,7 @@ def test_short_encoded_video_cannot_be_reported_as_complete(
         # Emulate an encoder/image-writer silently dropping later frames.
         with av.open(str(path), "w") as container:
             stream = container.add_stream("libsvtav1", rate=15)
-            stream.width, stream.height = 96, 64
+            stream.height, stream.width = first.shape[:2]
             stream.pix_fmt = "yuv420p"
             for packet in stream.encode(
                 av.VideoFrame.from_ndarray(first, format="rgb24")
@@ -232,15 +238,15 @@ def test_short_encoded_video_cannot_be_reported_as_complete(
     assert not (output / "meta/recap_temporal_stitch_report.json").exists()
 
 
-def test_mid_episode_resolution_change_fails_instead_of_resizing(staged, tmp_path):
+def test_mid_episode_wrong_aspect_ratio_is_rejected(staged, tmp_path):
     episode = finalizer.discover_episodes(staged)[0]
     _, frames = finalizer.load_episode(episode)
     second = frames[1]
     path = second["_frame_root"] / second["images"]["cam_high"]
-    assert cv2.imwrite(str(path), np.full((64, 98, 3), 90, np.uint8))
+    assert cv2.imwrite(str(path), np.full((36, 66, 3), 90, np.uint8))
     before = _digest_tree(staged)
     output = tmp_path / "changed_shape"
-    with pytest.raises(ValueError, match="Image shape changed"):
+    with pytest.raises(ValueError, match="aspect ratio"):
         finalizer.convert_dataset(staged, output, "test/video", image_storage="video")
     assert not (output / "meta/recap_temporal_stitch_report.json").exists()
     assert _digest_tree(staged) == before

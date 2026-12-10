@@ -9,7 +9,6 @@ import os
 import shutil
 
 import av
-import cv2
 import pyarrow.parquet as pq
 import pytest
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -42,17 +41,10 @@ def _digest_tree(root):
     }
 
 
-def _resize_raw(root):
-    for path in root.rglob("*.jpg"):
-        assert cv2.imwrite(str(path), cv2.resize(cv2.imread(str(path)), (96, 64)))
-
-
 @pytest.fixture
 def raw(tmp_path, monkeypatch):
     monkeypatch.setattr(hf_datasets_config, "HF_DATASETS_CACHE", tmp_path / "arrow")
-    root = _stage(tmp_path / "raw", native=False)
-    _resize_raw(root)
-    return root
+    return _stage(tmp_path / "raw", native=False)
 
 
 def _add_episode(raw, tmp_path, name="aaa", prompt="a third task"):
@@ -64,7 +56,6 @@ def _add_episode(raw, tmp_path, name="aaa", prompt="a third task"):
     manifest = json.loads(manifest_path.read_text())
     manifest["prompt"] = prompt
     manifest_path.write_text(json.dumps(manifest))
-    _resize_raw(destination)
     return destination
 
 
@@ -114,11 +105,11 @@ def test_append_preserves_old_media_and_indices_and_is_idempotent(
     assert rows["is_success"].to_pylist() == [True]
     reader = LeRobotDataset("test/incremental", root=output, download_videos=False)
     assert len(reader) == 5
-    assert reader[4]["observation.state"].shape == (int(layout[:-1]),)
-    assert all(
-        reader[4][key].shape == (3, 64, 96)
-        for key in finalizer.CAMERA_FEATURES.values()
-    )
+    appended = reader[4]
+    assert appended["observation.state"].shape == (int(layout[:-1]),)
+    for camera, key in finalizer.CAMERA_FEATURES.items():
+        height = 360 if camera == "cam_high" else 480
+        assert appended[key].shape == (3, height, 640)
     assert reader.meta.stats["action"]["count"].item() == 5
 
     # A no-op must neither re-encode nor rewrite metadata, media or the new index.
@@ -544,7 +535,6 @@ def test_historical_mixed_source_layouts_survive_worker_reload(raw, tmp_path, is
             frames_path.write_text(
                 "".join(json.dumps(frame) + "\n" for frame in frames)
             )
-        _resize_raw(episode)
     assert _convert(raw, output, action_layout="16d", isolate_episodes=isolated) == (
         4,
         8,

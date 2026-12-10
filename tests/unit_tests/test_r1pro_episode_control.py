@@ -39,7 +39,7 @@ rollout = _load("r1pro_recap_rollout_node")
 
 def _images():
     return {
-        name: np.zeros((8, 8, 3), dtype=np.uint8)
+        name: np.zeros((9 if name == "cam_high" else 12, 16, 3), dtype=np.uint8)
         for name in writer_module.CAMERA_NAMES
     }
 

@@ -30,7 +30,7 @@ def _episode(root, interval_ns=66_666_667):
     for tick, mono in enumerate((1_000_000_000, 1_000_000_000 + interval_ns)):
         writer.append_frame(
             images={
-                key: np.zeros((64, 96, 3), dtype=np.uint8)
+                key: np.zeros((36 if key == "cam_high" else 48, 64, 3), dtype=np.uint8)
                 for key in finalizer.CAMERA_FEATURES
             },
             state20=np.zeros(20, dtype=np.float32),

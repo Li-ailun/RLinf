@@ -720,6 +720,9 @@ def test_native_vr_capture_is_recorded_and_exported_without_waist_targets(
 
     client = make_rollout_client(_Transport(_NATIVE_META), "--execute", "--sync-infer")
     try:
+        client.cam_high = np.zeros((9, 16, 3), dtype=np.uint8)
+        client.cam_left_wrist = np.zeros((12, 16, 3), dtype=np.uint8)
+        client.cam_right_wrist = np.zeros((12, 16, 3), dtype=np.uint8)
         assert client.bridge.config.action_layout == "r1pro_16d_left_first"
         client._handle_control_event(client.episode_controller.handle_key("\n"))
         client._control_timer()

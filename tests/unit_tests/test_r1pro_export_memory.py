@@ -160,7 +160,11 @@ def test_isolated_video_worker_creates_then_appends_one_episode(
             mono = (episode_index + 1) * 1_000_000_000 + index * 66_666_667
             staging.append_frame(
                 images={
-                    key: np.full((64, 96, 3), 30 + index * 20, np.uint8)
+                    key: np.full(
+                        (36 if key == "cam_high" else 48, 64, 3),
+                        30 + index * 20,
+                        np.uint8,
+                    )
                     for key in ("cam_high", "cam_left_wrist", "cam_right_wrist")
                 },
                 state20=np.arange(20, dtype=np.float32),
@@ -196,7 +200,7 @@ def test_isolated_video_worker_creates_then_appends_one_episode(
         assert worker.write_episode_isolated(
             source, working, "test/isolated", episodes[0], options, None
         ) == (1, 3)
-    first = next((output / "videos").rglob("episode_000000.mp4"))
+    first = output / "videos/chunk-000/observation.images.cam_high/episode_000000.mp4"
     before_append = first.read_bytes()
     with staged_export(output) as working:
         assert worker.write_episode_isolated(
@@ -217,7 +221,7 @@ def test_isolated_video_worker_creates_then_appends_one_episode(
         stream = video.streams.video[0]
         assert stream.codec.canonical_name == "av1"
         assert stream.codec_context.pix_fmt == "yuv420p"
-        assert (stream.width, stream.height, stream.average_rate) == (96, 64, 15)
+        assert (stream.width, stream.height, stream.average_rate) == (640, 360, 15)
         decoded = list(video.decode(video=0))
         assert [
             float(frame.pts * frame.time_base) for frame in decoded

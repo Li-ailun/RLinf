@@ -49,9 +49,9 @@ def _stage(
             raw_action_layout="r1pro_20d_right_first",
         )
     images = {
-        "cam_high": np.full((8, 8, 3), 30, dtype=np.uint8),
-        "cam_left_wrist": np.full((8, 8, 3), 60, dtype=np.uint8),
-        "cam_right_wrist": np.full((8, 8, 3), 90, dtype=np.uint8),
+        "cam_high": np.full((36, 64, 3), 30, dtype=np.uint8),
+        "cam_left_wrist": np.full((48, 64, 3), 60, dtype=np.uint8),
+        "cam_right_wrist": np.full((48, 64, 3), 90, dtype=np.uint8),
     }
     writer = EpisodeStagingWriter(root)
 
@@ -158,14 +158,14 @@ def test_r1pro_absolute_16d_export_keeps_behavior_order_and_outcomes(tmp_path, n
         assert row["action_source"].item() == (i == 1)
         assert row["source_segment_index"].item() == i % 3
         assert row["task"] == ("stack the cups" if i == 3 else "stack the plates")
-        for camera, color in (
-            ("cam_high", 30),
-            ("cam_left_wrist", 60),
-            ("cam_right_wrist", 90),
+        for camera, height, color in (
+            ("cam_high", 360, 30),
+            ("cam_left_wrist", 480, 60),
+            ("cam_right_wrist", 480, 90),
         ):
-            assert row[f"observation.images.{camera}"][0, 0, 0].item() == pytest.approx(
-                color / 255
-            )
+            pixels = row[f"observation.images.{camera}"]
+            assert pixels.shape == (3, height, 640)
+            np.testing.assert_allclose(pixels[:, 0, 0].numpy(), color / 255)
 
     provenance = json.loads((output / "meta/recap_provenance.json").read_text())
     assert provenance["raw_action_layout"] == "r1pro_20d_right_first"

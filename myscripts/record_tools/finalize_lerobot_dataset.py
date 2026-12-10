@@ -24,7 +24,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 import pyarrow.parquet as pq
 from lerobot.datasets.lerobot_dataset import CODEBASE_VERSION, LeRobotDataset
@@ -64,6 +63,12 @@ CAMERA_FEATURES = {
     "cam_left_wrist": "observation.images.cam_left_wrist",
     "cam_right_wrist": "observation.images.cam_right_wrist",
 }
+# Fixed HWC export sizes, matching OpenPI's R1 Pro conversion convention.
+R1PRO_IMAGE_SHAPES = {
+    "cam_high": (360, 640, 3),
+    "cam_left_wrist": (480, 640, 3),
+    "cam_right_wrist": (480, 640, 3),
+}
 STATE_NAMES = [
     *(f"right_arm_j{i}" for i in range(7)),
     "right_gripper",
@@ -91,7 +96,8 @@ def parse_args() -> argparse.Namespace:
         choices=("image", "video"),
         default="image",
         help="Use video for compact AV1 MP4 camera storage (OpenPI v2.1 style), "
-        "or image for the legacy embedded-image format. Resolution and behavior labels are unchanged.",
+        "or image for embedded images. Both use head 640x360 and wrists 640x480; "
+        "behavior labels are unchanged.",
     )
     parser.add_argument(
         "--action-layout",
@@ -1032,19 +1038,35 @@ def load_episode(
     return manifest, merged
 
 
-def read_rgb(path: Path) -> np.ndarray:
-    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if bgr is None:
-        raise OSError(f"Cannot decode staging image: {path}")
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+def validate_image_aspect_ratio(
+    path: Path, size: tuple[int, int], target_shape: tuple[int, int, int]
+) -> None:
+    """Never normalize size by distorting, cropping or padding the camera view."""
+    width, height = size
+    target_height, target_width, _ = target_shape
+    if width * target_height != height * target_width:
+        raise ValueError(
+            f"Source image aspect ratio mismatch: {path}: {width}x{height} cannot "
+            f"resize to {target_width}x{target_height} without changing geometry; "
+            "raw data is preserved, no stretch/crop/pad is allowed"
+        )
 
 
-def infer_image_shapes(frame: dict) -> dict[str, tuple[int, ...]]:
-    root = Path(frame["_frame_root"])
-    return {
-        camera: read_rgb(root / frame["images"][camera]).shape
-        for camera in CAMERA_FEATURES
-    }
+def read_rgb(path: Path, target_shape: tuple[int, int, int]) -> np.ndarray:
+    """Match OpenPI's RGB/Lanczos conversion, with a field-of-view safety check."""
+    target_height, target_width, _ = target_shape
+    try:
+        with Image.open(path) as source:
+            source.load()
+            validate_image_aspect_ratio(path, source.size, target_shape)
+            image = source.convert("RGB")
+            if image.size != (target_width, target_height):
+                image = image.resize(
+                    (target_width, target_height), Image.Resampling.LANCZOS
+                )
+            return np.asarray(image, dtype=np.uint8)
+    except OSError as error:
+        raise OSError(f"Cannot decode staging image: {path}") from error
 
 
 def build_features(
@@ -1310,6 +1332,13 @@ def _existing_export(
             if shape[-1] != 3:
                 raise ValueError(f"Existing camera channels mismatch: {key}")
             image_shapes[camera] = tuple(shape)
+        if image_shapes[camera] != R1PRO_IMAGE_SHAPES[camera]:
+            height, width, _ = R1PRO_IMAGE_SHAPES[camera]
+            raise ValueError(
+                f"Existing camera resolution mismatch for {camera}: expected {width}x{height}. "
+                "Use a new --output directory to re-export from raw sources; "
+                "existing datasets are not resized or overwritten."
+            )
     expected_features = {
         **build_features(image_shapes, layout, options["image_storage"]),
         **DEFAULT_FEATURES,
@@ -1805,7 +1834,6 @@ def convert_dataset(
                     "AV1 encoder libsvtav1 is unavailable in the current LeRobot/PyAV environment"
                 ) from error
         rejected: dict[Path, dict] = {}
-        image_shapes = old["image_shapes"] if old is not None else None
         for path in pending:
             issue = None
             try:
@@ -1821,8 +1849,6 @@ def convert_dataset(
                     raise
                 manifest, frames = error.manifest, error.frames
                 issue = error.audit_record()
-            if image_shapes is None:
-                image_shapes = infer_image_shapes(frames[0])
             # Decode one image at a time. A corrupt image/shape is NOT permission
             # to delete raw data, even when the episode also has excessive jitter.
             for frame in frames:
@@ -1833,13 +1859,13 @@ def convert_dataset(
                     try:
                         with Image.open(image_path) as image:
                             image.load()
-                            shape = (image.height, image.width, 3)
+                            validate_image_aspect_ratio(
+                                image_path, image.size, R1PRO_IMAGE_SHAPES[camera]
+                            )
                     except OSError as error:
                         raise OSError(
                             f"Cannot decode staging image: {image_path}"
                         ) from error
-                    if shape != image_shapes[camera]:
-                        raise ValueError(f"Image shape changed for {camera} in {path}")
             if issue is not None:
                 if (
                     manifest.get("accepted") is not True
@@ -2010,10 +2036,7 @@ def _write_dataset(
         "allow_temporal_gaps": allow_temporal_gaps,
         "allow_dry_run": allow_dry_run,
     }
-    first_manifest, first_frames = load_episode(episode_dirs[0], **load_kwargs)
-    del first_manifest
-    image_shapes = infer_image_shapes(first_frames[0])
-    del first_frames
+    image_shapes = dict(R1PRO_IMAGE_SHAPES)
     if previous is not None and image_shapes != previous["image_shapes"]:
         raise ValueError("New episode camera resolution mismatch with existing dataset")
     if previous is not None:
@@ -2105,7 +2128,9 @@ def _write_dataset(
             for index, frame in enumerate(frames):
                 root = Path(frame["_frame_root"])
                 images = {
-                    feature: read_rgb(root / frame["images"][camera])
+                    feature: read_rgb(
+                        root / frame["images"][camera], image_shapes[camera]
+                    )
                     for camera, feature in CAMERA_FEATURES.items()
                 }
                 for camera, feature in CAMERA_FEATURES.items():
@@ -2158,12 +2183,17 @@ def _write_dataset(
             if image_storage == "video":
                 # The upstream image writer can swallow a PNG write failure.
                 # Never accept a shorter video that shifts observation/action alignment.
-                for feature in CAMERA_FEATURES.values():
+                for camera, feature in CAMERA_FEATURES.items():
                     video_path = output_root / dataset.meta.get_video_file_path(
                         episode_index, feature
                     )
                     with av.open(str(video_path)) as video:
-                        actual_frames = video.streams.video[0].frames
+                        stream = video.streams.video[0]
+                        actual_frames = stream.frames
+                        if (stream.height, stream.width, 3) != image_shapes[camera]:
+                            raise RuntimeError(
+                                f"Encoded video resolution mismatch: {video_path}"
+                            )
                     if actual_frames != len(frames):
                         raise RuntimeError(
                             f"Encoded video has {actual_frames} frames, expected {len(frames)}: {video_path}"

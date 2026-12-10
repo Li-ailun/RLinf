@@ -63,6 +63,8 @@ bash myscripts/record_tools/run_r1pro_native16_rollout.sh \
 
 2026-12-08：只转换真实执行后保留在 `accepted/` 的数据。首次运行创建输出；同轮同 policy 补录后，重跑原命令即可增量追加，不需要新参数或新目录。未对正式数据执行转换。
 
+先停止录制。下面的命令默认启用永久删源；要保留所有原始回合，运行前追加 `--on-temporal-jitter error`。
+
 ```bash
 cd /home/lixiang/PROJECT/RLinf
 .venv/bin/python myscripts/record_tools/finalize_lerobot_dataset.py \
@@ -76,18 +78,22 @@ cd /home/lixiang/PROJECT/RLinf
 
 `--image-storage video`对齐OpenPI的LeRobot v2.1视频布局：每个episode每路相机一个AV1 MP4，数值和标签另存Parquet。使用当前LeRobot的`libsvtav1 / yuv420p / CRF30 / GOP2`默认编码设置；视频有损压缩，但state/action保持float32、标签和索引不变。保留采集分辨率与指定fps，不增加缩放或抽帧。适用于16D和20D。
 
-不传 `--image-storage` 仍默认为 `image`；需要小体积数据集时，首次导出就指定 `video`，续转不能切换。原始 `accepted/` 不会删除；LeRobot 仅清理本次暂存范围内已编码的临时 PNG。每个新视频编码后校验帧数，异常直接报错，不静默改编码器。编码器来自 PyAV，无须修改系统 ffmpeg 或 Python 环境。实际压缩比例依画面内容和 episode 长度而异。
+不传 `--image-storage` 仍默认为 `image`；需要小体积数据集时，首次导出就指定 `video`，续转不能切换。合格原始 episode 保留；2026-12-10 起，默认会永久删除通过其余预检、但同源 15 Hz 采样间隔过大的未导出原始 episode，详见下面的删除规则。每个新视频编码后校验帧数，异常直接报错，不静默改编码器。编码器来自 PyAV，无须修改系统 ffmpeg 或 Python 环境。实际压缩比例依画面内容和 episode 长度而异。
 
 视频模式新增9项回归测试：真实AV1编码/解码、RGB顺序、逐帧PTS、16D/20D数值及标签与image模式一致、原始文件哈希不变、编码失败/少帧拒绝、分辨率变化拒绝，以及现有ValueDataset与SFT loader读取。加入这些测试后的相关CPU回归为131通过、1个既有可选依赖跳过。
 
 native16回合禁止导出20D：未发布的腰部反馈不能伪造为训练动作。历史20D可维持默认20D导出，也可显式投影16D。不同布局使用不同目录和匹配norm stats；不完整或矛盾的来源标记会报错。dry-run默认拒绝用于训练导出。
 
 - **只追加新数据。** 既有输出须是由本转换器生成的完整、兼容 LeRobot v2.1。按原始 episode 的完整路径去重（包含分类子目录），旧 episode/frame/task 编号、Parquet 和视频不变；无新增时不改动数据集。输入路径、repo-id、FPS、动作布局、图像存储、H50、质量阈值、采集轮次和 policy 均应保持兼容。不同 `ROLLOUT_ROOT` 不会自动合并。
-- **保留原始数据。** `meta/recap_export_index.json` 在成功创建或追加时保存各 episode 原始文件的路径与内容 SHA-256 指纹。续转仍要读取旧 episode 的原始文件来计算并校验指纹，但不会重编码旧媒体。建立指纹后，已导出的原始 episode 若被修改、移走或改名，转换会拒绝继续。
+- **保留合格原始数据。** `meta/recap_export_index.json` 在每条成功提交时保存原始文件路径与内容 SHA-256 指纹。续转仍要读取已导出 episode 的原始文件校验指纹，但不会重编码旧媒体。建立指纹后，已导出的原始 episode 若被修改、移走或改名，转换会拒绝继续，不会把它当成新问题数据删除。
 - **旧版兼容有限。** 没有增量索引的既有输出只接受本转换器能识别的 `recap_r1pro_provenance_v4_active_control_concat` 格式，包括已识别的两种历史字段变体：仅支持 20D 内嵌图像的早期版本，以及尚未记录 VR 动作布局审计的版本。未知格式、非预期缺字段或校验不通过均拒绝续转。旧输出须先对照时序审计和 Parquet 数值；即使通过，也不能证明历史 AV1 对应的源图从未修改。
 - **训练前冻结。** `--round-id 1` 是采集端首轮的目录约定（`round_001`），不表示第几次训练。第一次训练可用首轮数据；计算 returns、训练 Value 或生成 advantages 前停止补录和追加。已存在 returns/advantages 等派生标签时，无新增可原样返回，有新增则拒绝追加；确需纳入新数据，用新的 output 和 repo-id 重新导出并计算标签，不删除或沿用旧标签。下一轮若用训练出的 CFGv1 采集，记录 `--round-id 2` 和新的 `--policy-id`，使用对应的新输入和输出目录。
-- **全部成功才发布。** 转换在输出同级的隐藏暂存目录内复制元数据、硬链接旧媒体及 Parquet，再写入新数据；成功后用 Linux `renameat2` 原子发布，不支持该操作的文件系统会报错。发布前失败保留旧成品，首次失败不会公开半成品。断电或进程被强制杀死可能留下隐藏暂存目录，不会自动猜测是否可清理。未知或不完整的旧输出会被拒绝，不要删除旧成品来尝试续转。
-- **转换时独占使用。** 先停止录制、训练和回放，再导出。输出同级的隐藏 `.<output>.export.lock` 只防同一输出的转换器相互并发，不锁其他读写方；文件在运行结束后留存是正常的，不要删除。
+- **删除前先完成预检。** 所有新回合先通过数据、时序和图像检查：逐张用 Pillow 完整解码原图并检查分辨率。在删除第一条之前核对所有待删目录的身份、内容指纹、分类及符号链接；实际删除前再次核对。有待删项时，video 续转还检查既有 MP4 的视频头、视频流数量、帧数和分辨率；这不是逐帧解码或完整媒体损坏扫描。
+- **自动删除有严格范围，且不可恢复。** 默认 `--on-temporal-jitter delete` 只处理未导出的真实执行 episode：15 Hz、逻辑 tick 连续，并且所有校验超限间隔都是同一控制源的正向偏差，实际间隔减去约 66.667 ms 的目标周期后同时大于 35 ms 和 `--temporal-max-jitter-ms` 校验阈值。将阈值调到 35 ms 以下不会扩大删除范围；仅超过较严阈值、未超过 35 ms 时，转换报错并保留原件。删除整个问题原始 episode 目录（JPEG、JSONL、manifest 一并删除），不只删除某一帧。其他原始目录编号不重命名；LeRobot 内部 `episode_index`、全局 `index` 连续。控制源切换等待不按此规则删除；过短间隔、坏图、标签/布局错误、dry-run、磁盘或编码错误不授权删源。`--on-temporal-jitter error` 可关闭自动删除。
+- **删除审计。** 输出目录旁的隐藏 `.<output-name>.rejected_episodes.jsonl` 保存 `delete_intent` / `deleted`（或 `delete_failed`）、原始完整路径、staging ID、内容指纹、帧数、间隔和阈值；该文件不随 episode 暂存事务清理。审计只是记录，不能恢复被删除的图像。全部被拒绝时返回零条并保留审计，不生成虚假的空 LeRobot 数据集。审核后才在正式原始数据上运行；需要保留实验原件时先备份或使用 error 模式。
+- **逐 episode 提交，不再整批回滚。** 每条的媒体、Parquet、sidecar、报告及增量 index 一起用 Linux `renameat2` 原子发布。看到 `[COMMITTED]` 即表示该条已经提交；后面的 episode 编码失败不会清理前面已完成的条目。修复失败原因后重跑原命令，跳过已提交项，从第一条尚未提交的回合继续。旧媒体硬链接到暂存目录，不重复复制或编码。不支持原子发布的文件系统仍报错。断电/SIGKILL 可能留下隐藏暂存目录，不自动采用或删除这些不明残留；已发布元数据必须通过续转校验。
+- **内存控制参考 OpenPI。** 沿用逐 episode 写入和结束工作进程释放内存的思路；本 CLI 逐条串行启动新工作进程，有额外启动开销，不并发编码多个 episode。图片队列默认最多 16 张（`--image-queue-size 16`），满时阻塞生产者，线程数默认 8，`0` 为同步写入；写盘错误会上抛。工作进程成功写出后打印 PID 和峰值 RSS，随后退出。AV1 保留 `yuv420p / CRF30 / GOP2`，工作进程限制 SVT 并行级别为 `lp=2`（不是只有两条操作系统线程）。视频仍逐相机、逐帧编码，队列上限不是整个进程的 RAM 配额；单个超长 episode、编码器缓存、元数据规模、磁盘不足和系统故障仍可能导致失败。直接调用 Python API 默认同进程，需传 `isolate_episodes=True` 才有相同进程隔离。
+- **转换时独占使用。** 先停止录制、训练和回放，再导出。原始 `accepted/` 同级的 `.accepted.export.lock` 和输出同级的 `.<output>.export.lock` 防新版转换器在同一输入或输出上并发，不锁录制器、训练器或其他程序。文件在运行结束后留存正常，不要删除。使用不同输出时也不要手动并发处理同一原始目录。
 
 ## 旧20D
 

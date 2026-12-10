@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from lerobot.datasets.utils import (
     DEFAULT_PARQUET_PATH,
     DEFAULT_VIDEO_PATH,
 )
+from PIL import Image
 
 # Keep the existing `python myscripts/record_tools/finalize_lerobot_dataset.py` entry point.
 if __package__ in (None, ""):
@@ -43,6 +45,11 @@ from myscripts.record_tools.recap_export_transaction import (  # noqa: E402
     fingerprint_tree,
     resume_local_writer,
     staged_export,
+)
+from myscripts.record_tools.recap_rejected_episode import (  # noqa: E402
+    TemporalJitterError,
+    delete_rejected_episode,
+    validate_rejected_episode,
 )
 from rlinf.utils.r1pro_layout import (  # noqa: E402
     LAYOUT_16D,
@@ -104,6 +111,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--image-writer-threads", type=int, default=8)
     parser.add_argument(
+        "--image-queue-size",
+        type=int,
+        default=16,
+        help="Maximum queued decoded images; producer waits when full (default: 16).",
+    )
+    parser.add_argument(
+        "--on-temporal-jitter",
+        choices=("delete", "error"),
+        default="delete",
+        help="Default: permanently delete only unexported overlong 15 Hz episodes after preflight. "
+        "Use error to stop without deleting raw data.",
+    )
+    parser.add_argument(
         "--temporal-max-jitter-ms",
         type=float,
         default=35.0,
@@ -137,7 +157,10 @@ def parse_args() -> argparse.Namespace:
 def _episode_dirs(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
-    return sorted((path for path in directory.iterdir() if path.is_dir()), key=lambda path: path.name)
+    return sorted(
+        (path for path in directory.iterdir() if path.is_dir()),
+        key=lambda path: path.name,
+    )
 
 
 def discover_episodes(input_root: Path) -> list[Path]:
@@ -210,10 +233,14 @@ def _strict_bool_field(
     raise ValueError(f"Expected boolean {key} at {where}, got {value!r}")
 
 
-def _validate_source_labels(record: dict, source: str, *, where: str) -> tuple[bool, int]:
+def _validate_source_labels(
+    record: dict, source: str, *, where: str
+) -> tuple[bool, int]:
     """Validate the two active-control training sources: POLICY=0, intervention=1."""
     if source not in {"policy", "intervention"}:
-        raise ValueError(f"Unknown control_source={source!r} at {where}; expected policy/intervention")
+        raise ValueError(
+            f"Unknown control_source={source!r} at {where}; expected policy/intervention"
+        )
     if str(record.get("control_source", "")) != source:
         raise ValueError(f"control_source mismatch at {where}: expected {source!r}")
     intervention_flag = _strict_bool_field(
@@ -236,7 +263,9 @@ def _validate_source_labels(record: dict, source: str, *, where: str) -> tuple[b
     return intervention_flag, action_source
 
 
-def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str, int], dict], set[tuple[str, int]]]:
+def _load_raw_sources(
+    episode_dir: Path, manifest: dict
+) -> tuple[dict[tuple[str, int], dict], set[tuple[str, int]]]:
     """Load every active POLICY/intervention source frame into one reference map."""
     intervention_layout = _source_intervention_layout(manifest, episode_dir)
     sources: dict[tuple[str, int], dict] = {}
@@ -244,7 +273,9 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
 
     # v7 handoff frames are intentionally not part of the new active-control contract.
     legacy_handoff_frames = _load_jsonl(episode_dir / "handoffs" / "frames.jsonl")
-    declared_handoff = int(manifest.get("handoff_frame_count", len(legacy_handoff_frames)))
+    declared_handoff = int(
+        manifest.get("handoff_frame_count", len(legacy_handoff_frames))
+    )
     if declared_handoff or legacy_handoff_frames:
         raise ValueError(
             f"Legacy handoff frames are not accepted by active-control concatenation: {episode_dir}. "
@@ -284,9 +315,13 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
             f"declared={declared_intervention_count}, segments={len(segments)}"
         )
     if has_intervention and not segments:
-        raise ValueError(f"Correction episode has no intervention_segments: {episode_dir}")
+        raise ValueError(
+            f"Correction episode has no intervention_segments: {episode_dir}"
+        )
     if not has_intervention and segments:
-        raise ValueError(f"Autonomous episode unexpectedly contains intervention_segments: {episode_dir}")
+        raise ValueError(
+            f"Autonomous episode unexpectedly contains intervention_segments: {episode_dir}"
+        )
     segment_indices = [int(segment.get("segment_index", -1)) for segment in segments]
     if segment_indices != list(range(len(segments))):
         raise ValueError(
@@ -296,7 +331,9 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
     for segment_meta in segments:
         relative_path = segment_meta.get("relative_path")
         if not relative_path:
-            raise ValueError(f"Intervention segment missing relative_path: {episode_dir}")
+            raise ValueError(
+                f"Intervention segment missing relative_path: {episode_dir}"
+            )
         segment_dir = _local_reference(episode_dir, str(relative_path))
         source_file = f"{Path(str(relative_path)).as_posix()}/frames.jsonl"
         frames = _load_jsonl(segment_dir / "frames.jsonl")
@@ -310,16 +347,31 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
         for expected_index, frame in enumerate(frames):
             where = f"{segment_dir}:{expected_index}"
             if int(frame.get("frame_index", -1)) != expected_index:
-                raise ValueError(f"Non-contiguous intervention frame indices: {segment_dir}")
+                raise ValueError(
+                    f"Non-contiguous intervention frame indices: {segment_dir}"
+                )
             _validate_source_labels(frame, "intervention", where=where)
             if int(frame.get("control_generation", -1)) != expected_generation:
-                raise ValueError(f"Intervention generation mismatch at {segment_dir}:{expected_index}")
-            if int(frame.get("intervention_segment_index", -1)) != expected_segment_index:
-                raise ValueError(f"Intervention segment label mismatch at {segment_dir}:{expected_index}")
+                raise ValueError(
+                    f"Intervention generation mismatch at {segment_dir}:{expected_index}"
+                )
+            if (
+                int(frame.get("intervention_segment_index", -1))
+                != expected_segment_index
+            ):
+                raise ValueError(
+                    f"Intervention segment label mismatch at {segment_dir}:{expected_index}"
+                )
             state = _validate_vector20(frame, "state20", where=where)
-            intervention_action = _validate_vector20(frame, "intervention_action20", where=where)
-            if intervention_layout == LAYOUT_16D and not np.array_equal(intervention_action[16:], state[16:]):
-                raise ValueError(f"Native intervention torso audit must equal same-frame feedback at {where}")
+            intervention_action = _validate_vector20(
+                frame, "intervention_action20", where=where
+            )
+            if intervention_layout == LAYOUT_16D and not np.array_equal(
+                intervention_action[16:], state[16:]
+            ):
+                raise ValueError(
+                    f"Native intervention torso audit must equal same-frame feedback at {where}"
+                )
             _validate_images(frame, segment_dir, where=where)
             key = _source_key(source_file, expected_index)
             if key in sources:
@@ -328,16 +380,22 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
                 **frame,
                 "_frame_root": segment_dir,
                 "_behavior_action20": intervention_action,
-                "_action_timestamp_ns": int(frame.get("intervention_action_timestamp_ns", -1)),
+                "_action_timestamp_ns": int(
+                    frame.get("intervention_action_timestamp_ns", -1)
+                ),
             }
             all_refs.add(key)
             intervention_frames += 1
 
-    expected_intervention_count = int(manifest.get("intervention_frame_count", intervention_frames))
+    expected_intervention_count = int(
+        manifest.get("intervention_frame_count", intervention_frames)
+    )
     if intervention_frames != expected_intervention_count:
         raise ValueError(f"Manifest intervention_frame_count mismatch: {episode_dir}")
     if has_intervention and intervention_frames <= 0:
-        raise ValueError(f"Correction episode contains no valid intervention_action frames: {episode_dir}")
+        raise ValueError(
+            f"Correction episode contains no valid intervention_action frames: {episode_dir}"
+        )
     if has_intervention and len(policy_frames) <= 0:
         raise ValueError(
             f"Correction episode has no POLICY behavior frames: {episode_dir}. "
@@ -346,7 +404,11 @@ def _load_raw_sources(episode_dir: Path, manifest: dict) -> tuple[dict[tuple[str
     return sources, all_refs
 
 
-def _validate_manifest_category(episode_dir: Path, manifest: dict, *, allow_dry_run: bool) -> None:
+def _validate_manifest_category(
+    episode_dir: Path, manifest: dict, *, allow_dry_run: bool
+) -> None:
+    if "accepted" in manifest and manifest["accepted"] is not True:
+        raise ValueError(f"Episode is not accepted: {episode_dir}")
     outcome = manifest.get("outcome", manifest.get("decision"))
     if outcome not in {"success", "failure"}:
         raise ValueError(f"Accepted episode has invalid outcome: {episode_dir}")
@@ -363,7 +425,9 @@ def _validate_manifest_category(episode_dir: Path, manifest: dict, *, allow_dry_
     has_intervention = bool(manifest.get("has_intervention", False))
     category = manifest.get("category")
     if has_intervention and category != "correction":
-        raise ValueError(f"Intervention episode must have category='correction': {episode_dir}")
+        raise ValueError(
+            f"Intervention episode must have category='correction': {episode_dir}"
+        )
     if not has_intervention and category != outcome:
         raise ValueError(
             f"Pure autonomous episode category must equal outcome ({outcome}), got {category!r}: {episode_dir}"
@@ -381,6 +445,7 @@ def _validate_timeline(
     policy_publish_max_latency_ms: float,
     intervention_action_future_tolerance_ms: float,
     allow_temporal_gaps: bool,
+    jitter_errors: list[TemporalJitterError] | None = None,
 ) -> tuple[list[dict], dict[str, Any]]:
     timeline_path = episode_dir / "timeline.jsonl"
     timeline = _load_jsonl(timeline_path)
@@ -396,7 +461,9 @@ def _validate_timeline(
                 "re-record correction data."
             )
     elif schema != TIMELINE_SCHEMA:
-        raise ValueError(f"Unsupported/missing timeline schema in {episode_dir}: {schema!r}")
+        raise ValueError(
+            f"Unsupported/missing timeline schema in {episode_dir}: {schema!r}"
+        )
 
     if len(timeline) != int(manifest.get("timeline_frame_count", -1)):
         raise ValueError(f"Timeline frame count mismatch: {episode_dir}")
@@ -409,9 +476,13 @@ def _validate_timeline(
     nominal_period_ns = int(round(1e9 / fps))
     max_jitter_ns = int(round(temporal_max_jitter_ms * 1e6))
     max_policy_latency_ns = int(round(policy_publish_max_latency_ms * 1e6))
-    intervention_future_tolerance_ns = int(round(intervention_action_future_tolerance_ms * 1e6))
+    intervention_future_tolerance_ns = int(
+        round(intervention_action_future_tolerance_ms * 1e6)
+    )
     configured_action_max_age_ns = int(
-        round(float(manifest.get("metadata", {}).get("vr_target_max_age_sec", 0.2)) * 1e9)
+        round(
+            float(manifest.get("metadata", {}).get("vr_target_max_age_sec", 0.2)) * 1e9
+        )
     )
 
     merged: list[dict] = []
@@ -437,26 +508,36 @@ def _validate_timeline(
             raise ValueError(f"Non-contiguous timeline_index at {where}")
 
         source = str(entry.get("control_source", ""))
-        intervention_flag, action_source = _validate_source_labels(entry, source, where=where)
+        intervention_flag, action_source = _validate_source_labels(
+            entry, source, where=where
+        )
         segment_value = entry.get("intervention_segment_index")
         if source == "intervention":
             if segment_value is None:
-                raise ValueError(f"intervention frame missing intervention_segment_index at {where}")
+                raise ValueError(
+                    f"intervention frame missing intervention_segment_index at {where}"
+                )
             intervention_segment_index = int(segment_value)
             if intervention_segment_index < 0:
                 raise ValueError(f"Negative intervention_segment_index at {where}")
         else:
             if segment_value is not None:
-                raise ValueError(f"POLICY frame must not carry intervention_segment_index at {where}")
+                raise ValueError(
+                    f"POLICY frame must not carry intervention_segment_index at {where}"
+                )
             intervention_segment_index = None
 
         source_file = str(Path(str(entry.get("source_file", ""))).as_posix())
         source_frame_index = int(entry.get("source_frame_index", -1))
         key = _source_key(source_file, source_frame_index)
         if key in used_refs:
-            raise ValueError(f"Source frame referenced more than once in timeline: {episode_dir}:{key}")
+            raise ValueError(
+                f"Source frame referenced more than once in timeline: {episode_dir}:{key}"
+            )
         if key not in sources:
-            raise ValueError(f"Timeline references missing source frame: {episode_dir}:{key}")
+            raise ValueError(
+                f"Timeline references missing source frame: {episode_dir}:{key}"
+            )
         used_refs.add(key)
         source_frame = sources[key]
 
@@ -487,9 +568,13 @@ def _validate_timeline(
         source_segment_value = source_frame.get("intervention_segment_index")
         if source == "intervention":
             if int(source_segment_value) != intervention_segment_index:
-                raise ValueError(f"Timeline/source intervention_segment_index mismatch at {where}")
+                raise ValueError(
+                    f"Timeline/source intervention_segment_index mismatch at {where}"
+                )
         elif source_segment_value is not None:
-            raise ValueError(f"POLICY source frame unexpectedly has intervention_segment_index at {where}")
+            raise ValueError(
+                f"POLICY source frame unexpectedly has intervention_segment_index at {where}"
+            )
         if int(source_frame.get("_action_timestamp_ns", -1)) != action_timestamp_ns:
             raise ValueError(f"Timeline/source action timestamp mismatch at {where}")
 
@@ -507,7 +592,9 @@ def _validate_timeline(
         if previous_tick is not None and previous_mono is not None:
             tick_delta = tick - previous_tick
             if tick_delta <= 0:
-                raise ValueError(f"Non-increasing logical control_tick_index at {where}")
+                raise ValueError(
+                    f"Non-increasing logical control_tick_index at {where}"
+                )
             if not allow_temporal_gaps and tick_delta != 1:
                 raise ValueError(
                     f"Missing logical behavior tick at {where}: previous={previous_tick}, current={tick}. "
@@ -520,9 +607,16 @@ def _validate_timeline(
 
             if source_transition:
                 transition_type = f"{previous_source}_to_{source}"
-                transition_counts[transition_type] = transition_counts.get(transition_type, 0) + 1
-                if transition_type not in {"policy_to_intervention", "intervention_to_policy"}:
-                    raise ValueError(f"Unsupported source transition {transition_type} at {where}")
+                transition_counts[transition_type] = (
+                    transition_counts.get(transition_type, 0) + 1
+                )
+                if transition_type not in {
+                    "policy_to_intervention",
+                    "intervention_to_policy",
+                }:
+                    raise ValueError(
+                        f"Unsupported source transition {transition_type} at {where}"
+                    )
                 if previous_generation is None or generation != previous_generation + 1:
                     raise ValueError(
                         f"Controller source transition must advance control_generation exactly by one at {where}: "
@@ -530,9 +624,15 @@ def _validate_timeline(
                     )
                 current_source_segment_index += 1
                 transition_real_gap_ns = int(dt_ns)
-                transition_compressed_wait_ns = int(max(0, dt_ns - nominal_period_ns * tick_delta))
-                prev_action = np.asarray(merged[-1]["_behavior_action20"], dtype=np.float64)
-                cur_action = np.asarray(source_frame["_behavior_action20"], dtype=np.float64)
+                transition_compressed_wait_ns = int(
+                    max(0, dt_ns - nominal_period_ns * tick_delta)
+                )
+                prev_action = np.asarray(
+                    merged[-1]["_behavior_action20"], dtype=np.float64
+                )
+                cur_action = np.asarray(
+                    source_frame["_behavior_action20"], dtype=np.float64
+                )
                 diff = cur_action - prev_action
                 action_jump_l2 = float(np.linalg.norm(diff))
                 action_jump_linf = float(np.max(np.abs(diff)))
@@ -544,14 +644,19 @@ def _validate_timeline(
                         "previous_control_generation": int(previous_generation),
                         "control_generation": int(generation),
                         "real_gap_ms": float(dt_ns / 1e6),
-                        "compressed_wait_ms": float(transition_compressed_wait_ns / 1e6),
+                        "compressed_wait_ms": float(
+                            transition_compressed_wait_ns / 1e6
+                        ),
                         "action_jump_l2": action_jump_l2,
                         "action_jump_linf": action_jump_linf,
                         "action_jump_mean_abs": action_jump_mean_abs,
                     }
                 )
             else:
-                if previous_generation is not None and generation != previous_generation:
+                if (
+                    previous_generation is not None
+                    and generation != previous_generation
+                ):
                     raise ValueError(
                         f"control_generation changed without recorded controller-source transition at {where}: "
                         f"{previous_generation}->{generation}"
@@ -561,11 +666,17 @@ def _validate_timeline(
                 same_source_dt_values_ns.append(int(dt_ns))
                 same_source_abs_jitter_ns.append(int(abs(jitter_ns)))
                 if abs(jitter_ns) > max_jitter_ns:
-                    raise ValueError(
-                        f"15 Hz segment jitter exceeded at {where}: dt={dt_ns / 1e6:.3f} ms, "
-                        f"expected={expected_dt_ns / 1e6:.3f} ms, "
-                        f"jitter={jitter_ns / 1e6:.3f} ms, limit={temporal_max_jitter_ms:.3f} ms"
+                    error = TemporalJitterError(
+                        episode_dir,
+                        expected_timeline_index,
+                        dt_ns,
+                        expected_dt_ns,
+                        temporal_max_jitter_ms,
                     )
+                    error.deletable = error.deletable and tick_delta == 1
+                    if jitter_errors is None:
+                        raise error
+                    jitter_errors.append(error)
         else:
             current_source_segment_index = 0
 
@@ -661,19 +772,33 @@ def _validate_timeline(
             f"unreferenced={missing[:5]}, unexpected={extra[:5]}"
         )
 
-    intervention_positions = [i for i, frame in enumerate(merged) if frame["control_source"] == "intervention"]
-    first_intervention_index = intervention_positions[0] if intervention_positions else None
-    last_intervention_index = intervention_positions[-1] if intervention_positions else None
+    intervention_positions = [
+        i for i, frame in enumerate(merged) if frame["control_source"] == "intervention"
+    ]
+    first_intervention_index = (
+        intervention_positions[0] if intervention_positions else None
+    )
+    last_intervention_index = (
+        intervention_positions[-1] if intervention_positions else None
+    )
     has_policy_before_first_intervention = bool(
         first_intervention_index is not None
-        and any(frame["control_source"] == "policy" for frame in merged[:first_intervention_index])
+        and any(
+            frame["control_source"] == "policy"
+            for frame in merged[:first_intervention_index]
+        )
     )
     has_policy_after_last_intervention = bool(
         last_intervention_index is not None
-        and any(frame["control_source"] == "policy" for frame in merged[last_intervention_index + 1 :])
+        and any(
+            frame["control_source"] == "policy"
+            for frame in merged[last_intervention_index + 1 :]
+        )
     )
 
-    transition_waits_ns = [int(item["compressed_wait_ms"] * 1e6) for item in transition_audits]
+    transition_waits_ns = [
+        int(item["compressed_wait_ms"] * 1e6) for item in transition_audits
+    ]
     summary = {
         "episode_path": str(episode_dir),
         "timeline_schema": schema,
@@ -685,8 +810,12 @@ def _validate_timeline(
         "source_transitions": int(sum(transition_counts.values())),
         "transition_counts": transition_counts,
         "transition_audits": transition_audits,
-        "policy_to_intervention_transitions": int(transition_counts.get("policy_to_intervention", 0)),
-        "intervention_to_policy_transitions": int(transition_counts.get("intervention_to_policy", 0)),
+        "policy_to_intervention_transitions": int(
+            transition_counts.get("policy_to_intervention", 0)
+        ),
+        "intervention_to_policy_transitions": int(
+            transition_counts.get("intervention_to_policy", 0)
+        ),
         "intervention_segments": int(intervention_block_count),
         "has_policy_before_first_intervention": has_policy_before_first_intervention,
         "has_policy_after_last_intervention": has_policy_after_last_intervention,
@@ -696,22 +825,31 @@ def _validate_timeline(
         "nominal_fps": int(fps),
         "nominal_period_ms": nominal_period_ns / 1e6,
         "same_source_max_abs_jitter_ms": (
-            0.0 if not same_source_abs_jitter_ns else max(same_source_abs_jitter_ns) / 1e6
+            0.0
+            if not same_source_abs_jitter_ns
+            else max(same_source_abs_jitter_ns) / 1e6
         ),
         "same_source_p95_abs_jitter_ms": (
             0.0
             if not same_source_abs_jitter_ns
-            else float(np.percentile(np.asarray(same_source_abs_jitter_ns, dtype=np.float64), 95)) / 1e6
+            else float(
+                np.percentile(
+                    np.asarray(same_source_abs_jitter_ns, dtype=np.float64), 95
+                )
+            )
+            / 1e6
         ),
         "same_source_mean_dt_ms": (
             None
             if not same_source_dt_values_ns
-            else float(np.mean(np.asarray(same_source_dt_values_ns, dtype=np.float64))) / 1e6
+            else float(np.mean(np.asarray(same_source_dt_values_ns, dtype=np.float64)))
+            / 1e6
         ),
         "same_source_std_dt_ms": (
             None
             if not same_source_dt_values_ns
-            else float(np.std(np.asarray(same_source_dt_values_ns, dtype=np.float64))) / 1e6
+            else float(np.std(np.asarray(same_source_dt_values_ns, dtype=np.float64)))
+            / 1e6
         ),
         "transition_compressed_wait_total_ms": float(sum(transition_waits_ns) / 1e6),
         "transition_compressed_wait_max_ms": (
@@ -724,7 +862,9 @@ def _validate_timeline(
     return merged, summary
 
 
-def _annotate_action_chunk_boundaries(frames: list[dict], action_horizon: int) -> dict[str, Any]:
+def _annotate_action_chunk_boundaries(
+    frames: list[dict], action_horizon: int
+) -> dict[str, Any]:
     """Audit H-step chunks; POLICY<->intervention boundaries remain valid supervision."""
     if action_horizon <= 0:
         raise ValueError("action_horizon must be positive")
@@ -801,16 +941,24 @@ def _source_policy_layout(manifest: dict, episode_dir: Path) -> str:
         return LAYOUT_20D
     missing = contract.difference(metadata)
     if missing:
-        raise ValueError(f"Incomplete R1 Pro action layout metadata at {episode_dir}: missing {sorted(missing)}")
+        raise ValueError(
+            f"Incomplete R1 Pro action layout metadata at {episode_dir}: missing {sorted(missing)}"
+        )
 
     layout = canonical_layout(metadata["policy_action_layout"])
     dim = metadata["policy_action_dim"]
     if type(dim) is not int or dim != physical_dim(layout):
-        raise ValueError(f"policy_action_dim does not match {layout} at {episode_dir}: {dim!r}")
+        raise ValueError(
+            f"policy_action_dim does not match {layout} at {episode_dir}: {dim!r}"
+        )
     if canonical_layout(metadata["raw_action_layout"]) != LAYOUT_20D:
-        raise ValueError(f"Staging must use the raw robot-facing 20D layout: {episode_dir}")
+        raise ValueError(
+            f"Staging must use the raw robot-facing 20D layout: {episode_dir}"
+        )
     if metadata["policy_torso_commanded"] is not (layout == LAYOUT_20D):
-        raise ValueError(f"policy_torso_commanded does not match {layout} at {episode_dir}")
+        raise ValueError(
+            f"policy_torso_commanded does not match {layout} at {episode_dir}"
+        )
     if audit_key in metadata and (
         layout != LAYOUT_16D or metadata[audit_key] != "feedback_only"
     ):
@@ -824,17 +972,25 @@ def _source_intervention_layout(manifest: dict, episode_dir: Path) -> str:
     layout_key, audit_key = "intervention_action_layout", "intervention_torso_audit"
     if layout_key not in metadata:
         if audit_key in metadata:
-            raise ValueError(f"intervention audit is missing action layout at {episode_dir}")
+            raise ValueError(
+                f"intervention audit is missing action layout at {episode_dir}"
+            )
         # Historical native-policy episodes could still capture all 20 VR targets.
         return LAYOUT_20D
     layout = canonical_layout(metadata[layout_key])
     if layout != _source_policy_layout(manifest, episode_dir):
-        raise ValueError(f"intervention action layout must match policy layout at {episode_dir}")
+        raise ValueError(
+            f"intervention action layout must match policy layout at {episode_dir}"
+        )
     if layout == LAYOUT_16D:
         if metadata.get(audit_key) != "feedback_only":
-            raise ValueError(f"Native intervention torso audit must be feedback_only at {episode_dir}")
+            raise ValueError(
+                f"Native intervention torso audit must be feedback_only at {episode_dir}"
+            )
     elif audit_key in metadata:
-        raise ValueError(f"20D intervention cannot use torso audit instead of targets at {episode_dir}")
+        raise ValueError(
+            f"20D intervention cannot use torso audit instead of targets at {episode_dir}"
+        )
     return layout
 
 
@@ -853,6 +1009,7 @@ def load_episode(
     manifest = _read_manifest(episode_dir)
     _validate_manifest_category(episode_dir, manifest, allow_dry_run=allow_dry_run)
     sources, all_refs = _load_raw_sources(episode_dir, manifest)
+    jitter_errors: list[TemporalJitterError] = []
     merged, summary = _validate_timeline(
         episode_dir,
         manifest,
@@ -863,9 +1020,15 @@ def load_episode(
         policy_publish_max_latency_ms=policy_publish_max_latency_ms,
         intervention_action_future_tolerance_ms=intervention_action_future_tolerance_ms,
         allow_temporal_gaps=allow_temporal_gaps,
+        jitter_errors=jitter_errors,
     )
     summary.update(_annotate_action_chunk_boundaries(merged, action_horizon))
     manifest = {**manifest, "_temporal_stitch_summary": summary}
+    if jitter_errors:
+        error = jitter_errors[0]
+        error.deletable = all(item.deletable for item in jitter_errors)
+        error.frames, error.manifest = merged, manifest
+        raise error
     return manifest, merged
 
 
@@ -878,33 +1041,52 @@ def read_rgb(path: Path) -> np.ndarray:
 
 def infer_image_shapes(frame: dict) -> dict[str, tuple[int, ...]]:
     root = Path(frame["_frame_root"])
-    return {camera: read_rgb(root / frame["images"][camera]).shape for camera in CAMERA_FEATURES}
+    return {
+        camera: read_rgb(root / frame["images"][camera]).shape
+        for camera in CAMERA_FEATURES
+    }
 
 
 def build_features(
-    image_shapes: dict[str, tuple[int, ...]], action_layout: str = "20d", image_storage: str = "image"
+    image_shapes: dict[str, tuple[int, ...]],
+    action_layout: str = "20d",
+    image_storage: str = "image",
 ) -> dict:
     layout = canonical_layout(action_layout)
     dim = physical_dim(layout)
-    state_names = STATE_NAMES[8:16] + STATE_NAMES[:8] if layout == LAYOUT_16D else STATE_NAMES
+    state_names = (
+        STATE_NAMES[8:16] + STATE_NAMES[:8] if layout == LAYOUT_16D else STATE_NAMES
+    )
     action_names = [f"target_{name}" for name in state_names]
     features = {
         feature: {
             "dtype": image_storage,
-            "shape": (3, *image_shapes[camera][:2]) if image_storage == "video" else image_shapes[camera],
-            "names": ["channels", "height", "width"] if image_storage == "video" else ["height", "width", "channel"],
+            "shape": (3, *image_shapes[camera][:2])
+            if image_storage == "video"
+            else image_shapes[camera],
+            "names": ["channels", "height", "width"]
+            if image_storage == "video"
+            else ["height", "width", "channel"],
         }
         for camera, feature in CAMERA_FEATURES.items()
     }
     features.update(
         {
-            "observation.state": {"dtype": "float32", "shape": (dim,), "names": state_names},
+            "observation.state": {
+                "dtype": "float32",
+                "shape": (dim,),
+                "names": state_names,
+            },
             "action": {"dtype": "float32", "shape": (dim,), "names": action_names},
             "intervention_flag": {"dtype": "bool", "shape": (1,), "names": None},
             # 0=POLICY, 1=VR/intervention.  Kept explicitly for later action-curve coloring.
             "action_source": {"dtype": "int64", "shape": (1,), "names": ["source_id"]},
             # Increments at every POLICY<->VR boundary within one episode.
-            "source_segment_index": {"dtype": "int64", "shape": (1,), "names": ["segment_index"]},
+            "source_segment_index": {
+                "dtype": "int64",
+                "shape": (1,),
+                "names": ["segment_index"],
+            },
             "is_success": {"dtype": "bool", "shape": (1,), "names": None},
             "done": {"dtype": "bool", "shape": (1,), "names": None},
         }
@@ -929,8 +1111,12 @@ def _write_temporal_frame_sidecar(
         "category": manifest.get("category"),
         "outcome": manifest.get("outcome"),
         "policy_action_layout": source_policy_layout,
-        "intervention_action_layout": _source_intervention_layout(manifest, episode_dir),
-        "intervention_torso_audit": manifest.get("metadata", {}).get("intervention_torso_audit"),
+        "intervention_action_layout": _source_intervention_layout(
+            manifest, episode_dir
+        ),
+        "intervention_torso_audit": manifest.get("metadata", {}).get(
+            "intervention_torso_audit"
+        ),
         "policy_torso_commanded": source_policy_layout == LAYOUT_20D,
         "timeline_index": int(frame["_timeline_index"]),
         "control_tick_index": int(frame["_control_tick_index"]),
@@ -964,8 +1150,12 @@ def _write_temporal_frame_sidecar(
         "chunk_intervention_fraction": float(frame["_chunk_intervention_fraction"]),
         "chunk_contains_intervention": bool(frame["_chunk_contains_intervention"]),
         "chunk_all_intervention": bool(frame["_chunk_all_intervention"]),
-        "chunk_crosses_control_boundary": bool(frame["_chunk_crosses_control_boundary"]),
-        "chunk_truncated_by_episode_end": bool(frame["_chunk_truncated_by_episode_end"]),
+        "chunk_crosses_control_boundary": bool(
+            frame["_chunk_crosses_control_boundary"]
+        ),
+        "chunk_truncated_by_episode_end": bool(
+            frame["_chunk_truncated_by_episode_end"]
+        ),
     }
     stream.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -1231,6 +1421,40 @@ def _existing_export(
     }
 
 
+def _validate_existing_video_headers(output: Path, old: dict) -> None:
+    """Reject broken MP4 headers before irreversible source cleanup (no re-encode)."""
+    import av
+
+    info = old["info"]
+    for entry in old["entries"]:
+        index = entry["episode_index"]
+        for camera, key in CAMERA_FEATURES.items():
+            video = output / info["video_path"].format(
+                episode_chunk=index // info["chunks_size"],
+                episode_index=index,
+                video_key=key,
+            )
+            try:
+                with av.open(str(video)) as container:
+                    if len(container.streams.video) != 1:
+                        raise ValueError(
+                            f"Existing video stream count mismatch: {video}"
+                        )
+                    stream = container.streams.video[0]
+                    if (
+                        stream.frames != entry["frames"]
+                        or (stream.height, stream.width, 3)
+                        != old["image_shapes"][camera]
+                    ):
+                        raise ValueError(
+                            f"Existing video header/length mismatch: {video}"
+                        )
+            except av.error.FFmpegError as error:
+                raise ValueError(
+                    f"Cannot read existing video header: {video}"
+                ) from error
+
+
 def _validate_known_episode(
     entry: dict,
     manifest: dict,
@@ -1315,26 +1539,64 @@ def convert_dataset(
     image_storage: str = "image",
     action_horizon: int = 50,
     image_writer_threads: int = 8,
+    image_queue_size: int = 16,
+    on_temporal_jitter: str = "delete",
+    isolate_episodes: bool = False,
     temporal_max_jitter_ms: float = 35.0,
     policy_publish_max_latency_ms: float = 80.0,
     intervention_action_future_tolerance_ms: float = 25.0,
     allow_temporal_gaps: bool = False,
     allow_dry_run: bool = False,
 ) -> tuple[int, int]:
-    """Create or append transactionally; a repeated unchanged input is a no-op."""
+    """Preflight sources, reject authorized bad intervals, and commit each episode."""
+    if on_temporal_jitter not in {"delete", "error"}:
+        raise ValueError("on_temporal_jitter must be delete or error")
+    canonical_layout(action_layout)
+    if not isinstance(repo_id, str) or not repo_id.strip():
+        raise ValueError("repo_id must be a non-empty string")
+    if any(
+        type(value) is not int
+        for value in (fps, action_horizon, image_writer_threads, image_queue_size)
+    ):
+        raise ValueError("FPS/horizon/image writer resource limits must be integers")
+    if (
+        fps <= 0
+        or action_horizon <= 0
+        or image_writer_threads < 0
+        or image_queue_size <= 0
+    ):
+        raise ValueError("Invalid FPS/horizon/image writer resource limits")
+    if image_writer_threads > 32:
+        raise ValueError(
+            "image_writer_threads must be <=32; use a small bounded writer pool"
+        )
+    if not math.isfinite(temporal_max_jitter_ms) or temporal_max_jitter_ms < 0:
+        raise ValueError("temporal_max_jitter_ms must be finite and non-negative")
+    if (
+        not math.isfinite(policy_publish_max_latency_ms)
+        or policy_publish_max_latency_ms <= 0
+        or not math.isfinite(intervention_action_future_tolerance_ms)
+        or intervention_action_future_tolerance_ms < 0
+    ):
+        raise ValueError("Temporal action tolerances are invalid")
+    if image_storage not in {"image", "video"}:
+        raise ValueError(f"image_storage must be image or video, got {image_storage!r}")
     options = {
         "fps": fps,
         "action_layout": action_layout,
         "image_storage": image_storage,
         "action_horizon": action_horizon,
         "image_writer_threads": image_writer_threads,
+        "image_queue_size": image_queue_size,
         "temporal_max_jitter_ms": temporal_max_jitter_ms,
         "policy_publish_max_latency_ms": policy_publish_max_latency_ms,
         "intervention_action_future_tolerance_ms": intervention_action_future_tolerance_ms,
         "allow_temporal_gaps": allow_temporal_gaps,
         "allow_dry_run": allow_dry_run,
     }
-    input_root = input_root.expanduser().resolve()
+    input_root = input_root.expanduser().absolute()
+    if input_root.resolve() != input_root:
+        raise ValueError("Input root must be canonical, without symlink aliases")
     if output_root.expanduser().is_symlink():
         raise ValueError("Output must not be a symlink")
     output_root = output_root.expanduser().resolve()
@@ -1347,9 +1609,17 @@ def convert_dataset(
     load_kwargs = {
         key: value
         for key, value in options.items()
-        if key not in {"action_layout", "image_storage", "image_writer_threads"}
+        if key
+        not in {
+            "action_layout",
+            "image_storage",
+            "image_writer_threads",
+            "image_queue_size",
+        }
     }
-    with export_lock(output_root):
+    # The source lock also prevents two new converters targeting different
+    # outputs from racing a source deletion. Stop the recorder before exporting.
+    with export_lock(input_root), export_lock(output_root):
         episodes = discover_episodes(input_root)
         old = (
             _existing_export(output_root, input_root, repo_id, options)
@@ -1367,14 +1637,33 @@ def convert_dataset(
                     f"Source episode alias/symlink is not supported: {episode}"
                 )
             manifest = _read_manifest(episode)
+            _validate_manifest_category(episode, manifest, allow_dry_run=allow_dry_run)
+            if (
+                not isinstance(manifest.get("prompt"), str)
+                or not manifest["prompt"].strip()
+            ):
+                raise ValueError(f"Missing/invalid prompt: {episode}")
+            source_layout = _source_policy_layout(manifest, episode)
+            _source_intervention_layout(manifest, episode)
+            if (
+                source_layout == LAYOUT_16D
+                and canonical_layout(action_layout) == LAYOUT_20D
+            ):
+                raise ValueError(
+                    f"Native 16D source cannot be exported as 20D: {episode}"
+                )
             manifests[str(episode)] = manifest
             metadata = manifest.get("metadata", {})
+            if "rate_hz" in metadata and metadata["rate_hz"] != fps:
+                raise ValueError(
+                    f"Source recording rate does not match export FPS: {episode}"
+                )
             round_id, policy_id = metadata.get("round_id"), metadata.get("policy_id")
             if (
-                round_id is not None and (type(round_id) is not int or round_id <= 0)
+                "round_id" in metadata and (type(round_id) is not int or round_id <= 0)
             ) or (
-                policy_id is not None
-                and (not isinstance(policy_id, str) or not policy_id)
+                "policy_id" in metadata
+                and (not isinstance(policy_id, str) or not policy_id.strip())
             ):
                 raise ValueError(f"Invalid round_id/policy_id: {episode}")
             round_policies.add((round_id, policy_id))
@@ -1448,11 +1737,13 @@ def convert_dataset(
                             old,
                             canonical_layout(action_layout),
                         )
-                    entries.append({
-                        **current,
-                        "episode_index": entry["episode_index"],
-                        "frames": entry["frames"],
-                    })
+                    entries.append(
+                        {
+                            **current,
+                            "episode_index": entry["episode_index"],
+                            "frames": entry["frames"],
+                        }
+                    )
                 if stream.read().strip():
                     raise ValueError(
                         "Existing temporal sidecar has unexpected extra rows"
@@ -1469,13 +1760,15 @@ def convert_dataset(
                 ("source_policy_action_layouts", _source_policy_layout),
                 ("source_intervention_action_layouts", _source_intervention_layout),
             ):
-                actual_layouts = sorted({
-                    source_layout(
-                        manifests[entry["raw_episode_path"]],
-                        Path(entry["raw_episode_path"]),
-                    )
-                    for entry in entries
-                })
+                actual_layouts = sorted(
+                    {
+                        source_layout(
+                            manifests[entry["raw_episode_path"]],
+                            Path(entry["raw_episode_path"]),
+                        )
+                        for entry in entries
+                    }
+                )
                 previous_layouts = old["provenance"].get(key)
                 if previous_layouts is not None and previous_layouts != actual_layouts:
                     raise ValueError(
@@ -1494,41 +1787,148 @@ def convert_dataset(
                 raise ValueError(
                     "Cannot append to frozen export with derived returns/advantages/features; use a new output and recompute labels"
                 )
-        with staged_export(output_root) as working:
-            result = _write_dataset(
-                input_root,
-                working,
-                repo_id,
-                **options,
-                episode_dirs=pending,
-                previous=old,
+        print(
+            f"[PREFLIGHT] Checking {len(pending)} new episode(s), including images; no video encoding yet",
+            flush=True,
+        )
+        if CODEBASE_VERSION != "v2.1":
+            raise RuntimeError(
+                f"R1 Pro RECAP export requires LeRobot v2.1 support, got {CODEBASE_VERSION}"
             )
-            summaries = _read_export_json(working, "recap_temporal_stitch_report.json")[
-                "episodes"
-            ]
-            for i, path in enumerate(pending, start=len(entries)):
+        if image_storage == "video":
+            import av
+
+            try:
+                av.Codec("libsvtav1", "w")
+            except (ValueError, av.error.FFmpegError) as error:
+                raise RuntimeError(
+                    "AV1 encoder libsvtav1 is unavailable in the current LeRobot/PyAV environment"
+                ) from error
+        rejected: dict[Path, dict] = {}
+        image_shapes = old["image_shapes"] if old is not None else None
+        for path in pending:
+            issue = None
+            try:
+                manifest, frames = load_episode(path, **load_kwargs)
+            except TemporalJitterError as error:
+                if (
+                    on_temporal_jitter != "delete"
+                    or not error.deletable
+                    or fps != 15
+                    or allow_temporal_gaps
+                    or allow_dry_run
+                ):
+                    raise
+                manifest, frames = error.manifest, error.frames
+                issue = error.audit_record()
+            if image_shapes is None:
+                image_shapes = infer_image_shapes(frames[0])
+            # Decode one image at a time. A corrupt image/shape is NOT permission
+            # to delete raw data, even when the episode also has excessive jitter.
+            for frame in frames:
+                for camera in CAMERA_FEATURES:
+                    image_path = Path(frame["_frame_root"]) / frame["images"][camera]
+                    # OpenCV tolerates truncated JPEGs; Pillow's full decode
+                    # must succeed before a temporal error can permit deletion.
+                    try:
+                        with Image.open(image_path) as image:
+                            image.load()
+                            shape = (image.height, image.width, 3)
+                    except OSError as error:
+                        raise OSError(
+                            f"Cannot decode staging image: {image_path}"
+                        ) from error
+                    if shape != image_shapes[camera]:
+                        raise ValueError(f"Image shape changed for {camera} in {path}")
+            if issue is not None:
+                if (
+                    manifest.get("accepted") is not True
+                    or manifest.get("metadata", {}).get("rate_hz") != 15
+                ):
+                    raise ValueError(
+                        f"Rejected source lacks accepted/15 Hz identity: {path}"
+                    )
+                stat = path.stat()
+                rejected[path] = {
+                    "schema": "recap_r1pro_rejected_episode_v1",
+                    **fingerprints[str(path)],
+                    **issue,
+                    "source_inode": [stat.st_dev, stat.st_ino],
+                    "frames": len(frames),
+                    "output": str(output_root),
+                }
+            del frames
+        audit = output_root.parent / f".{output_root.name}.rejected_episodes.jsonl"
+        if rejected and old is not None and image_storage == "video":
+            _validate_existing_video_headers(output_root, old)
+        # Check every candidate before deleting even the first one.
+        for path, record in rejected.items():
+            validate_rejected_episode(input_root, path, record)
+        for path, record in rejected.items():
+            delete_rejected_episode(input_root, path, audit, record)
+        pending = [path for path in pending if path not in rejected]
+        result = (len(entries), int(old["info"]["total_frames"]) if old else 0)
+        for path in pending:
+            # A completed episode is the smallest independently published unit.
+            # Re-read metadata before each snapshot, never roll prior commits back.
+            previous = (
+                _existing_export(output_root, input_root, repo_id, options)
+                if output_root.exists()
+                else None
+            )
+            if previous is not None and list((output_root / "meta").glob("*.parquet")):
+                raise ValueError(
+                    "Cannot append to frozen export with derived returns/advantages"
+                )
+            with staged_export(output_root) as working:
+                if isolate_episodes:
+                    from myscripts.record_tools.recap_export_worker import (
+                        write_episode_isolated,
+                    )
+
+                    result = write_episode_isolated(
+                        input_root, working, repo_id, path, options, previous
+                    )
+                else:
+                    result = _write_dataset(
+                        input_root,
+                        working,
+                        repo_id,
+                        **options,
+                        episode_dirs=[path],
+                        previous=previous,
+                    )
                 current = fingerprints[str(path)]
                 if fingerprint_tree(path) != current["sha256"]:
                     raise ValueError(
                         f"Source episode changed during conversion: {path}"
                     )
-                summary = summaries[i]
-                entries.append({
+                summaries = _read_export_json(
+                    working, "recap_temporal_stitch_report.json"
+                )["episodes"]
+                entry = {
                     **current,
-                    "episode_index": i,
-                    "frames": int(summary["frames"]),
-                })
-            index = {
-                "schema": "recap_r1pro_incremental_export_v1",
-                "repo_id": repo_id,
-                "source_input": str(input_root),
-                "episodes": entries,
-            }
-            (working / "meta/recap_export_index.json").write_text(
-                json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
+                    "episode_index": len(entries),
+                    "frames": int(summaries[-1]["frames"]),
+                }
+                index = {
+                    "schema": "recap_r1pro_incremental_export_v1",
+                    "repo_id": repo_id,
+                    "source_input": str(input_root),
+                    "episodes": [*entries, entry],
+                }
+                (working / "meta/recap_export_index.json").write_text(
+                    json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            entries.append(entry)
+            print(
+                f"[COMMITTED] episode_index={entry['episode_index']} source={path} "
+                f"total_episodes={result[0]} total_frames={result[1]}",
+                flush=True,
             )
         print(
-            f"Export complete: appended={len(pending)}, skipped={len(known)}, total_episodes={result[0]}, total_frames={result[1]}"
+            f"Export complete: appended={len(pending)}, skipped={len(known)}, rejected_deleted={len(rejected)}, "
+            f"total_episodes={result[0]}, total_frames={result[1]}"
         )
         return result
 
@@ -1543,6 +1943,7 @@ def _write_dataset(
     image_storage: str = "image",
     action_horizon: int = 50,
     image_writer_threads: int = 8,
+    image_queue_size: int = 16,
     temporal_max_jitter_ms: float = 35.0,
     policy_publish_max_latency_ms: float = 80.0,
     intervention_action_future_tolerance_ms: float = 25.0,
@@ -1560,12 +1961,19 @@ def _write_dataset(
         raise ValueError("action_horizon must be positive")
     if temporal_max_jitter_ms < 0:
         raise ValueError("temporal_max_jitter_ms must be non-negative")
-    if policy_publish_max_latency_ms <= 0 or intervention_action_future_tolerance_ms < 0:
+    if (
+        policy_publish_max_latency_ms <= 0
+        or intervention_action_future_tolerance_ms < 0
+    ):
         raise ValueError("Temporal action tolerances are invalid")
     if CODEBASE_VERSION != "v2.1":
-        raise RuntimeError(f"R1 Pro RECAP export requires LeRobot v2.1 support, got {CODEBASE_VERSION}")
+        raise RuntimeError(
+            f"R1 Pro RECAP export requires LeRobot v2.1 support, got {CODEBASE_VERSION}"
+        )
     if image_storage not in ("image", "video"):
-        raise ValueError(f"image_storage must be 'image' or 'video', got {image_storage!r}")
+        raise ValueError(
+            f"image_storage must be 'image' or 'video', got {image_storage!r}"
+        )
     if image_storage == "video":
         import av
 
@@ -1574,7 +1982,9 @@ def _write_dataset(
         try:
             av.Codec("libsvtav1", "w")
         except (ValueError, av.error.FFmpegError) as error:
-            raise RuntimeError("AV1 encoder libsvtav1 is unavailable in the current LeRobot/PyAV environment") from error
+            raise RuntimeError(
+                "AV1 encoder libsvtav1 is unavailable in the current LeRobot/PyAV environment"
+            ) from error
 
     layout = canonical_layout(action_layout)
     source_layouts = []
@@ -1582,7 +1992,9 @@ def _write_dataset(
     for episode_dir in episode_dirs:
         manifest = _read_manifest(episode_dir)
         source_layout = _source_policy_layout(manifest, episode_dir)
-        source_intervention_layouts.append(_source_intervention_layout(manifest, episode_dir))
+        source_intervention_layouts.append(
+            _source_intervention_layout(manifest, episode_dir)
+        )
         if source_layout == LAYOUT_16D and layout == LAYOUT_20D:
             raise ValueError(
                 f"Native 16D policy episode cannot be exported as 20D training targets: {episode_dir}. "
@@ -1601,10 +2013,11 @@ def _write_dataset(
     first_manifest, first_frames = load_episode(episode_dirs[0], **load_kwargs)
     del first_manifest
     image_shapes = infer_image_shapes(first_frames[0])
+    del first_frames
     if previous is not None and image_shapes != previous["image_shapes"]:
         raise ValueError("New episode camera resolution mismatch with existing dataset")
     if previous is not None:
-        dataset = resume_local_writer(output_root, repo_id, image_writer_threads)
+        dataset = resume_local_writer(output_root, repo_id, 0)
     else:
         dataset = LeRobotDataset.create(
             repo_id=repo_id,
@@ -1613,12 +2026,31 @@ def _write_dataset(
             fps=fps,
             features=build_features(image_shapes, layout, image_storage),
             use_videos=image_storage == "video",
-            image_writer_threads=image_writer_threads,
+            image_writer_threads=0,
         )
+    from myscripts.record_tools.recap_export_worker import BoundedImageWriter
+
+    dataset.image_writer = BoundedImageWriter(image_writer_threads, image_queue_size)
 
     temporal_sidecar_path = output_root / "meta" / "recap_temporal_stitch.jsonl"
 
-    prior = previous["provenance"] if previous is not None else {}
+    prior = dict(previous["provenance"]) if previous is not None else {}
+    if previous is not None:
+        # Historical exports omit these sets. Reconstruct after each reload,
+        # including in the isolated worker; parent-only mutations do not survive.
+        for key, source_layout in (
+            ("source_policy_action_layouts", _source_policy_layout),
+            ("source_intervention_action_layouts", _source_intervention_layout),
+        ):
+            prior[key] = sorted(
+                {
+                    source_layout(
+                        _read_manifest(Path(entry["raw_episode_path"])),
+                        Path(entry["raw_episode_path"]),
+                    )
+                    for entry in previous["entries"]
+                }
+            )
     old_count = int(prior.get("episodes", 0))
     round_ids: set[int] = (
         {prior["round_id"]} if prior.get("round_id") is not None else set()
@@ -1633,7 +2065,13 @@ def _write_dataset(
     )
 
     with contextlib.ExitStack() as resources:
-        resources.callback(dataset.stop_image_writer)
+
+        def stop_writer():
+            writer, dataset.image_writer = dataset.image_writer, None
+            if writer is not None:
+                writer.stop()
+
+        resources.callback(stop_writer)
         temporal_stream = resources.enter_context(
             open(
                 temporal_sidecar_path,
@@ -1646,7 +2084,9 @@ def _write_dataset(
         ):
             manifest, frames = load_episode(episode_dir, **load_kwargs)
             if _source_policy_layout(manifest, episode_dir) != source_layout:
-                raise ValueError(f"Staging layout changed during conversion: {episode_dir}")
+                raise ValueError(
+                    f"Staging layout changed during conversion: {episode_dir}"
+                )
             metadata = manifest.get("metadata", {})
             if "round_id" in metadata:
                 round_ids.add(int(metadata["round_id"]))
@@ -1682,11 +2122,19 @@ def _write_dataset(
                 dataset.add_frame(
                     {
                         **images,
-                        "observation.state": robot20_to_policy(frame["state20"], layout),
-                        "action": robot20_to_policy(frame["_behavior_action20"], layout),
-                        "intervention_flag": np.asarray([intervention_flag], dtype=np.bool_),
+                        "observation.state": robot20_to_policy(
+                            frame["state20"], layout
+                        ),
+                        "action": robot20_to_policy(
+                            frame["_behavior_action20"], layout
+                        ),
+                        "intervention_flag": np.asarray(
+                            [intervention_flag], dtype=np.bool_
+                        ),
                         "action_source": np.asarray([action_source], dtype=np.int64),
-                        "source_segment_index": np.asarray([source_segment_index], dtype=np.int64),
+                        "source_segment_index": np.asarray(
+                            [source_segment_index], dtype=np.int64
+                        ),
                         "is_success": np.asarray([is_success], dtype=np.bool_),
                         "done": np.asarray([index == len(frames) - 1], dtype=np.bool_),
                     },
@@ -1711,7 +2159,9 @@ def _write_dataset(
                 # The upstream image writer can swallow a PNG write failure.
                 # Never accept a shorter video that shifts observation/action alignment.
                 for feature in CAMERA_FEATURES.values():
-                    video_path = output_root / dataset.meta.get_video_file_path(episode_index, feature)
+                    video_path = output_root / dataset.meta.get_video_file_path(
+                        episode_index, feature
+                    )
                     with av.open(str(video_path)) as video:
                         actual_frames = video.streams.video[0].frames
                     if actual_frames != len(frames):
@@ -1742,7 +2192,9 @@ def _write_dataset(
         "allow_temporal_gaps": bool(allow_temporal_gaps),
         "temporal_max_jitter_ms": float(temporal_max_jitter_ms),
         "policy_publish_max_latency_ms": float(policy_publish_max_latency_ms),
-        "intervention_action_future_tolerance_ms": float(intervention_action_future_tolerance_ms),
+        "intervention_action_future_tolerance_ms": float(
+            intervention_action_future_tolerance_ms
+        ),
         "temporal_stitch_sidecar": temporal_sidecar_path.name,
         "timeline_semantics": "active_control_segments_concat",
         "transition_wait_recording": "excluded",
@@ -1769,7 +2221,9 @@ def _write_dataset(
         "source_segment_index_semantics": "increments_at_each_policy_intervention_boundary",
     }
     provenance_path = output_root / "meta" / "recap_provenance.json"
-    provenance_path.write_text(json.dumps(provenance, ensure_ascii=False, indent=2), encoding="utf-8")
+    provenance_path.write_text(
+        json.dumps(provenance, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
     report = {
         "schema": "recap_r1pro_temporal_stitch_report_v4_active_control_concat",
@@ -1783,33 +2237,48 @@ def _write_dataset(
         "source_transition_wait_is_compressed": True,
         "temporal_max_jitter_ms": float(temporal_max_jitter_ms),
         "episodes": temporal_summaries,
-        "global_missing_control_ticks": sum(int(summary["missing_control_ticks"]) for summary in temporal_summaries),
+        "global_missing_control_ticks": sum(
+            int(summary["missing_control_ticks"]) for summary in temporal_summaries
+        ),
         "global_same_source_max_abs_jitter_ms": max(
-            (float(summary["same_source_max_abs_jitter_ms"]) for summary in temporal_summaries),
+            (
+                float(summary["same_source_max_abs_jitter_ms"])
+                for summary in temporal_summaries
+            ),
             default=0.0,
         ),
         "global_transition_compressed_wait_total_ms": sum(
-            float(summary["transition_compressed_wait_total_ms"]) for summary in temporal_summaries
+            float(summary["transition_compressed_wait_total_ms"])
+            for summary in temporal_summaries
         ),
         "global_transition_compressed_wait_max_ms": max(
-            (float(summary["transition_compressed_wait_max_ms"]) for summary in temporal_summaries),
+            (
+                float(summary["transition_compressed_wait_max_ms"])
+                for summary in temporal_summaries
+            ),
             default=0.0,
         ),
         "global_chunk_boundary_crossing_anchors": sum(
-            int(summary["chunk_boundary_crossing_anchors"]) for summary in temporal_summaries
+            int(summary["chunk_boundary_crossing_anchors"])
+            for summary in temporal_summaries
         ),
         "global_policy_chunk_boundary_crossing_anchors": sum(
-            int(summary["policy_chunk_boundary_crossing_anchors"]) for summary in temporal_summaries
+            int(summary["policy_chunk_boundary_crossing_anchors"])
+            for summary in temporal_summaries
         ),
         "global_intervention_chunk_boundary_crossing_anchors": sum(
-            int(summary["intervention_chunk_boundary_crossing_anchors"]) for summary in temporal_summaries
+            int(summary["intervention_chunk_boundary_crossing_anchors"])
+            for summary in temporal_summaries
         ),
         "global_chunk_truncated_by_episode_end_anchors": sum(
-            int(summary["chunk_truncated_by_episode_end_anchors"]) for summary in temporal_summaries
+            int(summary["chunk_truncated_by_episode_end_anchors"])
+            for summary in temporal_summaries
         ),
     }
     report_path = output_root / "meta" / "recap_temporal_stitch_report.json"
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     return old_count + len(episode_dirs), total_frames
 
 
@@ -1824,6 +2293,9 @@ def main() -> None:
         image_storage=args.image_storage,
         action_horizon=args.action_horizon,
         image_writer_threads=args.image_writer_threads,
+        image_queue_size=args.image_queue_size,
+        on_temporal_jitter=args.on_temporal_jitter,
+        isolate_episodes=True,
         temporal_max_jitter_ms=args.temporal_max_jitter_ms,
         policy_publish_max_latency_ms=args.policy_publish_max_latency_ms,
         intervention_action_future_tolerance_ms=args.intervention_action_future_tolerance_ms,

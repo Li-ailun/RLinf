@@ -198,9 +198,16 @@ def test_failed_append_keeps_previous_dataset_and_retry_appends_once(
         patch.setattr(LeRobotDataset, "encode_episode_videos", fail_second_new)
         with pytest.raises(RuntimeError, match="second new episode"):
             _convert(raw, output, action_layout="16d", image_storage="video")
-    assert _digest_tree(output) == before
-    assert len(LeRobotDataset("test/incremental", root=output)) == 4
+    # The first new episode is an independent durable commit, even though the
+    # second one failed. Previously published media are never rewritten.
+    after = _digest_tree(output)
+    for name, identity in before.items():
+        if name.startswith(("data/", "videos/", "images/")):
+            assert after[name] == identity
+    assert len(LeRobotDataset("test/incremental", root=output)) == 5
+    first_new = after["data/chunk-000/episode_000002.parquet"]
     assert _convert(raw, output, action_layout="16d", image_storage="video") == (4, 6)
+    assert _digest_tree(output)["data/chunk-000/episode_000002.parquet"] == first_new
 
 
 @pytest.mark.parametrize(
@@ -493,6 +500,62 @@ def test_historical_v4_exports_append_without_rewriting_old_audit(
     after = _digest_tree(output)
     assert _convert(raw, output, action_layout=layout) == (3, 5)
     assert _digest_tree(output) == after
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_historical_mixed_source_layouts_survive_worker_reload(raw, tmp_path, isolated):
+    output = tmp_path / "export"
+    _convert(raw, output, action_layout="16d")
+    (output / "meta/recap_export_index.json").unlink()
+    path = output / "meta/recap_provenance.json"
+    provenance = json.loads(path.read_text())
+    provenance.pop("source_intervention_action_layouts")
+    path.write_text(json.dumps(provenance))
+    audit = output / "meta/recap_temporal_stitch.jsonl"
+    rows = [json.loads(line) for line in audit.read_text().splitlines()]
+    audit.write_text(
+        "".join(
+            json.dumps(
+                {
+                    k: v
+                    for k, v in row.items()
+                    if k
+                    not in {"intervention_action_layout", "intervention_torso_audit"}
+                }
+            )
+            + "\n"
+            for row in rows
+        )
+    )
+    # Add native16 correction/failure episodes after the old robot20 sources.
+    previous_sources = set(finalizer.discover_episodes(raw))
+    _stage(raw.parent, native=True)
+    for episode in set(finalizer.discover_episodes(raw)) - previous_sources:
+        manifest_path = episode / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["metadata"]["intervention_action_layout"] = "r1pro_16d_left_first"
+        manifest["metadata"]["intervention_torso_audit"] = "feedback_only"
+        manifest_path.write_text(json.dumps(manifest))
+        for segment in manifest.get("intervention_segments", []):
+            frames_path = episode / segment["relative_path"] / "frames.jsonl"
+            frames = [json.loads(line) for line in frames_path.read_text().splitlines()]
+            for frame in frames:
+                frame["intervention_action20"][16:] = frame["state20"][16:]
+            frames_path.write_text(
+                "".join(json.dumps(frame) + "\n" for frame in frames)
+            )
+        _resize_raw(episode)
+    assert _convert(raw, output, action_layout="16d", isolate_episodes=isolated) == (
+        4,
+        8,
+    )
+    provenance = json.loads(path.read_text())
+    assert provenance["source_intervention_action_layouts"] == [
+        "r1pro_16d_left_first",
+        "r1pro_20d_right_first",
+    ]
+    _add_episode(raw, tmp_path)
+    assert _convert(raw, output, action_layout="16d") == (5, 9)
 
 
 @pytest.mark.parametrize("storage", ["image", "video"])

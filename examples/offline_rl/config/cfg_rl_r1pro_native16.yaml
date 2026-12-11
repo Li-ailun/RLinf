@@ -1,4 +1,4 @@
-# Bounded adaptation default, NOT a claim that 20 steps trains a useful policy.
+# Default training budget; use --smoke for a one-step validation run.
 defaults:
   - r1pro_training_collection
   - model/pi0_5_r1pro_native_cfg@actor.model
@@ -23,7 +23,7 @@ runner:
     experiment_name: r1pro_native16_cfg
     logger_backends: [tensorboard]
   max_epochs: -1
-  max_steps: ${oc.decode:${oc.env:RLINF_TRAIN_STEPS,20}}
+  max_steps: ${oc.decode:${oc.env:RLINF_TRAIN_STEPS,30000}}
   val_check_interval: -1
   save_interval: 20
 data:

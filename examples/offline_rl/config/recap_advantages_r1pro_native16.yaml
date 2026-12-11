@@ -13,6 +13,7 @@ advantage:
   tag: ${oc.env:RLINF_RECAP_TAG,round_001}
   returns_tag: ${oc.env:RLINF_RETURNS_TAG,${oc.env:RLINF_RECAP_TAG,round_001}}
   model:
+    precision: fp32
     critic_expert_variant: gemma_1m
     siglip_path: ${oc.env:RLINF_SIGLIP_PATH,${oc.env:REPO_PATH}/checkpoints/recap/siglip2-so400m-patch14-224}
     gemma3_path: ${oc.env:RLINF_GEMMA3_PATH,${oc.env:REPO_PATH}/checkpoints/recap/gemma-3-270m}

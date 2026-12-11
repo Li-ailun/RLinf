@@ -10,8 +10,11 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
-from openpi import transforms as openpi_transforms
+import pytest
+import torch
+from omegaconf import OmegaConf
 
+from openpi import transforms as openpi_transforms
 from rlinf.models.embodiment.openpi.policies.r1pro_policy import R1ProInputs
 
 
@@ -30,6 +33,81 @@ def _load_compute_advantages_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_advantage_checkpoint_kwargs_preserve_precision(tmp_path, precision):
+    mod = _load_compute_advantages_module()
+    cfg = OmegaConf.create(
+        {
+            "advantage": {
+                "value_checkpoint": str(tmp_path),
+                "model": {"precision": precision},
+            },
+            "data": {"robot_type": "r1pro_16d", "model_type": "pi05"},
+        }
+    )
+    kwargs = mod._parse_value_model_kwargs(cfg)
+    assert kwargs["precision"] == precision
+    del cfg.advantage.model.precision
+    assert mod._parse_value_model_kwargs(cfg)["precision"] == "bf16"
+
+
+@pytest.mark.parametrize("precision", ["fp32", None])
+def test_value_checkpoint_loader_preserves_factory_precision(
+    monkeypatch, tmp_path, precision
+):
+    from rlinf.models.embodiment.value_model import recap
+
+    captured = {}
+
+    class ModelBuildReached(Exception):
+        pass
+
+    def capture_factory_config(cfg):
+        captured.update(OmegaConf.to_container(cfg, resolve=True))
+        # Stop before allocating pretrained backbones or loading tokenizer assets.
+        raise ModelBuildReached
+
+    monkeypatch.setattr(recap, "get_model", capture_factory_config)
+    kwargs = {} if precision is None else {"precision": precision}
+    with pytest.raises(ModelBuildReached):
+        recap.ValueCriticModel.from_checkpoint(tmp_path, device="cpu", **kwargs)
+    assert captured["precision"] == ("bf16" if precision is None else precision)
+
+
+@pytest.mark.parametrize(
+    "precision,model_precision", [("fp32", "float32"), ("bf16", "bfloat16")]
+)
+def test_value_factory_fp32_disables_tf32_without_changing_bf16_defaults(
+    monkeypatch, precision, model_precision
+):
+    from rlinf.models.embodiment.value_model import recap
+
+    class ModelBuildReached(Exception):
+        pass
+
+    def capture_model_config(cfg):
+        assert cfg.precision == model_precision
+        raise ModelBuildReached
+
+    monkeypatch.setattr(recap, "ValueCriticModel", capture_model_config)
+    original_matmul = torch.get_float32_matmul_precision()
+    original_cudnn = torch.backends.cudnn.allow_tf32
+    try:
+        torch.set_float32_matmul_precision("medium")
+        torch.backends.cudnn.allow_tf32 = True
+        with pytest.raises(ModelBuildReached):
+            recap.get_model(OmegaConf.create({"precision": precision}))
+        if precision == "fp32":
+            assert torch.get_float32_matmul_precision() == "highest"
+            assert torch.backends.cudnn.allow_tf32 is False
+        else:
+            assert torch.get_float32_matmul_precision() == "medium"
+            assert torch.backends.cudnn.allow_tf32 is True
+    finally:
+        torch.set_float32_matmul_precision(original_matmul)
+        torch.backends.cudnn.allow_tf32 = original_cudnn
 
 
 def test_r1pro_build_obs_to_openpi_transform():

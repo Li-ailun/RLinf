@@ -596,6 +596,7 @@ class ValueCriticModel(nn.Module):
         device="cuda",
         env_type="libero",
         model_type="pi05",
+        precision="bf16",
         default_prompt=None,
         norm_stats=None,
         num_return_bins=201,
@@ -618,6 +619,7 @@ class ValueCriticModel(nn.Module):
             device: Device to run inference on.
             env_type: Environment type (e.g., "libero").
             model_type: Model type ("pi0", "pi05").
+            precision: Model precision ("fp32" or "bf16"); match Value training.
             default_prompt: Default prompt to inject if none provided.
             norm_stats: Normalization stats (loaded from checkpoint if not provided).
             num_return_bins: Number of return bins.
@@ -652,6 +654,7 @@ class ValueCriticModel(nn.Module):
         cfg = OmegaConf.create(
             {
                 "model_path": str(checkpoint_dir),
+                "precision": precision,
                 "critic_expert_variant": critic_expert_variant,
                 "num_bins": num_return_bins,
                 "v_min": return_min,

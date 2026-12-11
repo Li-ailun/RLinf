@@ -21,7 +21,7 @@ bash toolkits/recap_r1pro/smoke_native16_cfg.sh
 - 混合 POLICY/VR 的数据类型是 `rollout`，不是专家 SFT。保留完整成功/失败 episode；H50 动作窗不跨 episode，但在同一 episode 内可以跨越 POLICY ↔ VR 的交接点，不按动作来源切窗或加掩码。默认 N=10、top 30%（分位阈值在 70th percentile）；intervention 强制正标签只影响最终布尔标签，不修改 continuous advantage 或回合结果。
 - 首轮策略默认读 `checkpoints/openpi/pi05-r1pro-16d-fp32-7000/model.safetensors`，对应 stats 在同目录的 `lixiang/stack_plates_and_cups_16d/norm_stats.json`。另一个兼容基础模型需显式设置 `RLINF_NATIVE_MODEL_PATH`，stats 不在默认位置时还需 `RLINF_NATIVE_NORM_STATS`。
 - 如果基础模型或兼容 SFT 自带上述 stats（也支持 `assets/lixiang/stack_plates_and_cups_16d/norm_stats.json`），显式提供的文件必须逐字节一致；即使 16D 形状相同，不同的统计量也会被拒绝。只有未附带 stats 的兼容来源才单独使用外部文件。
-- Value 是**独立 BF16 critic**，使用其自己的本地 SigLIP2 和 Gemma3/tokenizer 资产；可用 `RLINF_SIGLIP_PATH`、`RLINF_GEMMA3_PATH` 指定。不要将它们当作策略权重。
+- Value 是**独立 FP32 critic**，训练及后续 advantage 打分均使用 FP32，关闭 TF32；训练关闭 AMP/GradScaler。使用其自己的本地 SigLIP2 和 Gemma3/tokenizer 资产，可用 `RLINF_SIGLIP_PATH`、`RLINF_GEMMA3_PATH` 指定。不要将它们当作策略权重。
 
 以下命令由操作人员按顺序执行，路径替换为实际路径：
 
@@ -58,7 +58,7 @@ bash toolkits/recap_r1pro/run_native16_recap.sh returns --return-range
 # 在当前 shell 执行上面输出的两个 export，再运行：
 bash toolkits/recap_r1pro/run_native16_recap.sh value
 # 用刚才真实创建的 value.XXXXXX 目录名替换下面的占位符。
-export RLINF_VALUE_CHECKPOINT="$RLINF_LOG_ROOT/value.XXXXXX/r1pro_native16_value/checkpoints/global_step_20/actor"
+export RLINF_VALUE_CHECKPOINT="$RLINF_LOG_ROOT/value.XXXXXX/r1pro_native16_value/checkpoints/global_step_30000/actor"
 bash toolkits/recap_r1pro/run_native16_recap.sh advantages
 bash toolkits/recap_r1pro/run_native16_recap.sh cfg
 ```
@@ -67,17 +67,24 @@ bash toolkits/recap_r1pro/run_native16_recap.sh cfg
 
 ### 步数、显存和日志
 
-Value/CFG 默认均为 **20 个优化步**，这是有界适配默认值，不是正式训练计划或收敛指标。`value --smoke` 和 `cfg --smoke` 各做一步并保存；`advantages --smoke` 缩小 batch，仍需给**全部帧**打标签；`returns` 始终处理完整回合。这些 launcher 路径使用真实模型和训练硬件，不等于上面的微型 CPU 自检。有计划的正式运行自行指定 `RLINF_TRAIN_STEPS`、学习率/暖启、batch、保存间隔（例如附加 `runner.save_interval=100`）及独立评估。
+Value/CFG 默认均为 **30000 个优化步**（2026-12-11 更新），不是 30000 个 epoch，也不是收敛保证。`RLINF_TRAIN_STEPS` 或 `runner.max_steps` 仍可覆盖预算，优化器调度器的总步数随之更新。`value --smoke` 和 `cfg --smoke` 仍各做一步并保存；`advantages --smoke` 缩小 batch，仍需给**全部帧**打标签；`returns` 始终处理完整回合。这些 launcher 路径使用真实模型和训练硬件，不等于上面的微型 CPU 自检。默认任务、模型路径、学习率、batch 和保存间隔未改；保存间隔仍为 20 步，30000 步每阶段会触发约 1500 次 checkpoint 保存，完整权重和优化器状态可能占用大量磁盘空间，可显式追加例如 `runner.save_interval=1000`。独立评估及 FP32 显存验收仍须完成。
 
 策略采用 FP32 参数、嵌入、计算和 FSDP 通信，不开 AMP/GradScaler/TF32。expert-only 冻结视觉和语言专家 0，保留动作专家，训练配方不是只更新投影层；开启非重入激活检查点、`use_orig_params=true`。Value/CFG 默认 `cluster.component_placement.actor=0`（单卡）；硬件 smoke 也指定卡 0、global batch 1。多卡须显式选择 placement（如 `cluster.component_placement.actor=all`），确保 global batch 可被 micro batch × world size 整除。默认的 `no_shard` 不是分片省显存。完整 FP32 训练在 24 GB 卡上能否容纳优化器和激活**尚未验证**；正式训练前单独测峰值显存，必要时评估受支持的多卡分片，不静默切成 BF16/TF32。
 
 launcher 为每个 Value/CFG 运行在 `RLINF_LOG_ROOT`（默认 `logs/native16_recap`）分配唯一的 `value.*` / `cfg.*` 目录。查看 TensorBoard：`.venv/bin/tensorboard --logdir "$RLINF_LOG_ROOT"`。检查 loss、正/负样本、条件/无条件分组和学习率；仅 loss 有限不能说明策略变好。检查点在运行目录的 `<experiment_name>/checkpoints/global_step_<N>/actor/`。
 
+### FP32 / 30000 步配置验收（2026-12-11）
+
+- native16 Value/CFG 默认预算改为 30000 步，Value 与 advantage 均显式选择 FP32；任务、权重路径、数据选择和旧 20D 配方未改。
+- 补齐 advantage 配置解析 → `ValueCriticModel.from_checkpoint` → 模型工厂的精度传递，避免配置写 FP32 但模型仍按 BF16 构建；未指定精度的通用调用保留原 BF16 默认。
+- 配置、精度传递、累积集合、微型 native CFG 和数据 loader 的 CPU 回归 **133 passed**；验证环境变量/CLI 步数覆盖、调度器一致及 `--smoke` 单步覆盖。Ruff lint/format 和 `git diff --check` 通过。
+- 全仓 pytest 仍在 `toolkits/realworld_check/test_dosw1_controller.py` 收集阶段遇到 `gymnasium.envs` 导入错误；未修改环境，也不宣称全库通过。未启动正式训练，未验证完整 FP32 Value/CFG 的 GPU 显存或长程效果。
+
 ## 加载训练后的策略
 
 ```bash
 bash myscripts/inference_tools/run_r1pro_native16_cfg_server.sh \
-  "$RLINF_LOG_ROOT/cfg.XXXXXX/r1pro_native16_cfg/checkpoints/global_step_20/actor" \
+  "$RLINF_LOG_ROOT/cfg.XXXXXX/r1pro_native16_cfg/checkpoints/global_step_30000/actor" \
   --guidance-type positive --guidance-scale 1.0 --host 127.0.0.1 --port 8000
 ```
 
@@ -109,5 +116,5 @@ bash myscripts/inference_tools/run_r1pro_native16_cfg_server.sh \
 - 全库单元测试收集：740 项，成功；不是执行了全部 GPU/分布式测试。21 个改动 Python 文件通过 Ruff lint/format，三个新脚本通过 `bash -n`，`git diff --check` 通过。
 - 微型原生 FP32 网络已验证：混合标签/VR forced-positive → 两步真实梯度更新 → checkpoint 与资产保存 → 严格重载 → CFG 与后续 RTC。包含错标签、错资产、同形状错权重、续训配置变化及符号链接路径的拒绝测试。
 - 采用测试先行与独立审查，补齐了归一化/权重摘要、数据位置与优化器配置校验。依赖包仍有已知弃用提示及 CPU pin-memory 提示，未为消除提示改动环境。
-- **尚未验证**：完整尺寸模型的 GPU/FSDP forward/backward、峰值显存、长程收敛、真实策略效果、机器人及 RTC 时延。默认 20 步配置不代表已完成正式训练。
+- **尚未验证**：完整尺寸模型的 GPU/FSDP forward/backward、峰值显存、长程收敛、真实策略效果、机器人及 RTC 时延。当时默认的 20 步配置不代表已完成正式训练；当前预算见上面的“步数、显存和日志”。
 - 代码保留在当前 RLinf 工作区，未提交；没有修改 OpenPI、已有模型/数据、用户维护的 README 或 ROS/键盘/VR 控制流程。

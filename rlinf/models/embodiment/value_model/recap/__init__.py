@@ -59,6 +59,7 @@ def get_model(cfg: DictConfig, torch_dtype=None) -> ValueCriticModel:
             - num_bins, v_min, v_max
             - action_dim, action_horizon, max_token_len
             - siglip_path, gemma3_path
+            - precision: "fp32" for full precision with TF32 disabled, or "bf16"
             - freeze_vision_encoder, train_expert_only
             - model_path: checkpoint path (optional)
         torch_dtype: unused, kept for interface compat.
@@ -93,6 +94,12 @@ def get_model(cfg: DictConfig, torch_dtype=None) -> ValueCriticModel:
         vlm_kwargs["dtype"] = "float16"
     else:
         vlm_kwargs["dtype"] = "float32"
+
+    if precision in ("fp32", "float32"):
+        # Apply equally to Value training and checkpoint-based advantage scoring.
+        # FP32 parameter storage alone does not prevent reduced-precision CUDA math.
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
 
     critic_kwargs = {
         "critic_expert_variant": getattr(cfg, "critic_expert_variant", "gemma_100m"),

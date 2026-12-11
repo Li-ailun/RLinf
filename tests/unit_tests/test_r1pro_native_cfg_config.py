@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def recipe_env(monkeypatch):
+    monkeypatch.delenv("RLINF_TRAIN_STEPS", raising=False)
     for name, value in {
         "REPO_PATH": str(ROOT),
         "RLINF_NATIVE_DATASET_PATH": "/tmp/native_dataset",
@@ -44,7 +45,13 @@ def test_native_cfg_recipe_and_value_scoring_contracts():
     validate_native_cfg_training_config(cfg)
     assert cfg.actor.model.openpi.train_expert_only is True
     assert cfg.actor.fsdp_config.gradient_checkpointing is True
-    assert cfg.runner.max_steps == cfg.actor.optim.total_training_steps == 20
+    for training in (cfg, value):
+        assert training.actor.model.precision == "fp32"
+        for key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
+            assert training.actor.fsdp_config.mixed_precision[key] == "fp32"
+        assert training.actor.fsdp_config.amp_autocast.enabled is False
+        assert training.actor.fsdp_config.grad_scaler.enabled is False
+    assert advantage.advantage.model.precision == "fp32"
     assert value.data.return_min == advantage.data.return_min == -500
     assert value.data.return_max == advantage.data.return_max == 0
     assert (
@@ -64,6 +71,7 @@ def test_native_cfg_recipe_and_value_scoring_contracts():
         == advantage.advantage.model.critic_expert_variant
     )
     for key in (
+        "precision",
         "siglip_path",
         "gemma3_path",
         "tokenizer_path",
@@ -72,6 +80,31 @@ def test_native_cfg_recipe_and_value_scoring_contracts():
         "v_max",
     ):
         assert value.actor.model[key] == advantage.advantage.model[key]
+
+
+@pytest.mark.usefixtures("recipe_env")
+@pytest.mark.parametrize(
+    "config_name", ["recap_value_r1pro_native16", "cfg_rl_r1pro_native16"]
+)
+@pytest.mark.parametrize(
+    "env_steps,overrides,expected_steps",
+    [
+        (None, [], 30000),
+        ("17", [], 17),
+        ("17", ["runner.max_steps=9"], 9),
+    ],
+)
+def test_native_training_and_scheduler_share_step_budget(
+    monkeypatch, config_name, env_steps, overrides, expected_steps
+):
+    if env_steps is not None:
+        monkeypatch.setenv("RLINF_TRAIN_STEPS", env_steps)
+    with initialize_config_dir(
+        version_base="1.3", config_dir=str(ROOT / "examples/offline_rl/config")
+    ):
+        config = compose(config_name=config_name, overrides=overrides)
+    assert config.runner.max_steps == expected_steps
+    assert config.actor.optim.total_training_steps == expected_steps
 
 
 @pytest.mark.usefixtures("recipe_env")
@@ -198,3 +231,7 @@ def test_native_launcher_preserves_arguments_and_python_failure(
         assert "runner.max_steps=1" in args
         assert "actor.optim.total_training_steps=1" in args
         assert "cluster.component_placement.actor=0" in args
+        assert (
+            prepared.runner.max_steps == prepared.actor.optim.total_training_steps == 1
+        )
+        assert prepared.actor.model.precision == "fp32"

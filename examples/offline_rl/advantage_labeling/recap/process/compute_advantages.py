@@ -239,6 +239,7 @@ def _parse_value_model_kwargs(cfg: DictConfig) -> dict:
         # Dropping it would silently force pi05 and corrupt advantages for a
         # pi0-trained critic.
         "model_type": data_cfg.get("model_type", "pi05"),
+        "precision": model_cfg.get("precision", "bf16"),
         "num_return_bins": model_cfg.get("num_bins", 201),
         "return_min": model_cfg.get("v_min", -1.0),
         "return_max": model_cfg.get("v_max", 0.0),
@@ -921,7 +922,9 @@ def save_advantages_to_dataset(
             dataset_path, save_df, dataset_type=dataset_type
         )
         if validate_audit.get("intervention_negative_frames", 0) != 0:
-            raise AssertionError("Intervention advantage validation unexpectedly found negatives")
+            raise AssertionError(
+                "Intervention advantage validation unexpectedly found negatives"
+            )
 
         adv_filename = f"advantages_{tag}.parquet" if tag else "advantages.parquet"
         adv_path = meta_dir / adv_filename
@@ -1139,8 +1142,12 @@ def compute_advantages(cfg: DictConfig) -> None:
             logger.info("Unified Advantage Threshold (across ALL datasets)")
             logger.info(f"{'=' * 60}")
             logger.info(f"  Number of datasets: {len(all_advantages)}")
-            logger.info(f"  Eligible samples per dataset: {[len(a) for a in all_advantages]}")
-            logger.info(f"  Total threshold-calibration samples: {len(combined_advantages)}")
+            logger.info(
+                f"  Eligible samples per dataset: {[len(a) for a in all_advantages]}"
+            )
+            logger.info(
+                f"  Total threshold-calibration samples: {len(combined_advantages)}"
+            )
             logger.info(
                 f"  Combined advantage range: [{combined_advantages.min():.4f}, {combined_advantages.max():.4f}]"
             )

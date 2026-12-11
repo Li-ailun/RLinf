@@ -17,7 +17,7 @@ cluster:
 runner:
   task_type: sft
   max_epochs: -1
-  max_steps: ${oc.decode:${oc.env:RLINF_TRAIN_STEPS,20}}
+  max_steps: ${oc.decode:${oc.env:RLINF_TRAIN_STEPS,30000}}
   val_check_interval: -1
   save_interval: 20
   logger:
@@ -62,7 +62,7 @@ actor:
   seed: 0
   model:
     # Separate RECAP critic, not the converted FP32 policy.
-    precision: bf16
+    precision: fp32
     action_dim: 32
     action_horizon: 50
     max_token_len: 200
@@ -90,6 +90,10 @@ actor:
       param_dtype: ${actor.model.precision}
       reduce_dtype: ${actor.model.precision}
       buffer_dtype: ${actor.model.precision}
+    amp_autocast:
+      enabled: false
+    grad_scaler:
+      enabled: false
 reward:
   use_reward_model: false
 critic:
